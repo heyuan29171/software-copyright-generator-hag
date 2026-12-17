@@ -10,7 +10,7 @@ Run it against the frozen build::
     # 1. build a console variant so output is visible
     python scripts/build_exe.py --console
     # 2. run the verification build
-    dist/软著申请材料生成器-verify.exe --self-test
+    dist/软著申请材料生成软件-verify.exe --self-test
 """
 
 from __future__ import annotations

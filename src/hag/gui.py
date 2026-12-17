@@ -21,7 +21,7 @@ from typing import Any
 
 from .server import generate_materials, inspect_project
 
-WINDOW_TITLE = "软著申请材料生成器 — by heyuan"
+WINDOW_TITLE = "软著申请材料生成软件 — by heyuan"
 WINDOW_MIN_SIZE = (820, 640)
 
 
@@ -180,7 +180,7 @@ class App:
         header.pack(fill="x")
         ttk.Label(
             header,
-            text="软著申请材料生成器",
+            text="软著申请材料生成软件",
             font=("Microsoft YaHei UI", 13, "bold"),
         ).pack(side="left")
         ttk.Label(

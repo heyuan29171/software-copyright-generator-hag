@@ -48,7 +48,7 @@ def _show_fatal(message: str) -> None:
 
         root = tk.Tk()
         root.withdraw()
-        messagebox.showerror("软著申请材料生成器", message)
+        messagebox.showerror("软著申请材料生成软件", message)
         root.destroy()
     except Exception:
         # Last resort: a frozen windowed build has no console, so write a file

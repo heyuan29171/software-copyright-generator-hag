@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hag"
-version = "0.6.0"
+version = "1.0.0"
 description = "Software copyright (软著) application material generator exposed as an MCP server"
 readme = "README.md"
 requires-python = ">=3.11"

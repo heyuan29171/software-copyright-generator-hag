@@ -2,7 +2,7 @@
 
 Run after packaging::
 
-    python scripts/probe_mcp.py dist/软著申请材料生成器.exe
+    python scripts/probe_mcp.py dist/软著申请材料生成软件.exe
 
 It performs the initialize handshake, lists the tools, calls one that needs no
 arguments, and then runs a real generation through the MCP surface. A window

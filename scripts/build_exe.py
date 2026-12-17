@@ -5,19 +5,20 @@ someone pasted once. Run it with::
 
     python scripts/build_exe.py
 
-The result is ``dist/软著申请材料生成器.exe``: one file, no console window,
+The result is ``dist/软著申请材料生成软件.exe``: one file, no console window,
 no Python installation required on the target machine.
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-APP_NAME = "软著申请材料生成器"
+APP_NAME = "软著申请材料生成软件"
 ENTRY = ROOT / "src" / "hag" / "app.py"
 DIST = ROOT / "dist"
 BUILD = ROOT / "build"
@@ -54,22 +55,6 @@ EXCLUDES = [
     "PyQt5",
     "PyQt6",
 ]
-
-
-def _find_upx() -> Path | None:
-    """Directory holding upx.exe, or None when it is not installed."""
-    found = shutil.which("upx")
-    if found:
-        return Path(found).parent
-    for base in (
-        Path.home() / "AppData/Local/Microsoft/WinGet/Packages",
-        Path("C:/Program Files"),
-        Path("C:/upx"),
-    ):
-        if base.is_dir():
-            for candidate in base.rglob("upx.exe"):
-                return candidate.parent
-    return None
 
 
 def build(*, console: bool = False, lite: bool = False) -> Path:
@@ -110,6 +95,8 @@ def build(*, console: bool = False, lite: bool = False) -> Path:
         # No console: this is the flag that stops a black window appearing.
         *([] if console else ["--windowed"]),
         "--onefile",
+        # UPX can corrupt bundled runtime DLLs and is never used for releases.
+        "--noupx",
         "--name",
         name,
         "--distpath",
@@ -165,17 +152,24 @@ def build(*, console: bool = False, lite: bool = False) -> Path:
     for module in excludes:
         args.extend(["--exclude-module", module])
 
-    # UPX compresses the bundled Python runtime. Without it the lite build sits
-    # just above the 30 MB single-file limit of the free upload space.
-    upx_dir = _find_upx()
-    if upx_dir is not None:
-        args.extend(["--upx-dir", str(upx_dir)])
-        args.extend(["--upx-exclude", "vcruntime140.dll"])
-
     args.append(str(entry))
 
+    # PyInstaller resolves binary dependencies through PATH. Keep that lookup
+    # on the Python installation and Windows system directories so unrelated
+    # copies of runtime DLLs elsewhere on PATH (for example under WindowsApps)
+    # are not bundled into the executable.
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join(
+        [
+            sys.base_prefix,
+            str(Path(system_root) / "System32"),
+            system_root,
+        ]
+    )
+
     print("building:", " ".join(args[:6]), "...")
-    subprocess.run(args, check=True, cwd=ROOT)
+    subprocess.run(args, check=True, cwd=ROOT, env=env)
 
     produced = DIST / f"{name}.exe"
     if not produced.is_file():

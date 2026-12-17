@@ -15,13 +15,13 @@ VSVersionInfo(
         '080404B0',
         [
           StringStruct('CompanyName', 'heyuan'),
-          StringStruct('FileDescription', '软著申请材料生成器'),
-          StringStruct('FileVersion', '0.6.0'),
+          StringStruct('FileDescription', '软著申请材料生成软件'),
+          StringStruct('FileVersion', '1.0.0'),
           StringStruct('InternalName', 'hag'),
           StringStruct('LegalCopyright', 'Copyright (c) 2026 heyuan. All rights reserved.'),
-          StringStruct('OriginalFilename', '软著申请材料生成器.exe'),
-          StringStruct('ProductName', '软著申请材料生成器'),
-          StringStruct('ProductVersion', '0.6.0'),
+          StringStruct('OriginalFilename', '软著申请材料生成软件.exe'),
+          StringStruct('ProductName', '软著申请材料生成软件'),
+          StringStruct('ProductVersion', '1.0.0'),
           StringStruct('Author', 'heyuan'),
           StringStruct('Comments', 'heyuan29171@outlook.com')
         ]
