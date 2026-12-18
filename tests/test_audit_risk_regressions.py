@@ -74,14 +74,68 @@ class TestEnvAndUnquotedSecrets:
         "line",
         [
             'password = os.getenv("PASSWORD")',
+            "os.getenv(PASSWORD)",
             "token = tokenizer.tokenize(text)",
             "password = config.password",
+            "config.password",
+            "verify(password=pw)",
+            "login(user=u, password=pwd)",
+            "db.query(User).filter_by(password=x)",
+            "const password = form.password;",
+            "const token = event.target.value;",
+            "password = auth.password",
+            "password = user_password",
+            "token = access_token",
+            "password = $DB_PASSWORD",
+            "password = password_hash",
+            "password_hash",
+            "token = token or default",
+            "token or default",
+            "password = currentPassword",
+            "password = user.profile.password",
+            "password = get_password()",
+            "password = someObject.someField;",
+            "token = other_name;",
         ],
     )
     def test_code_expressions_are_not_masked_as_literals(self, line: str) -> None:
         text, fired = mask_line(line)
         assert text == line
         assert fired == []
+        assert not looks_like_secret_assignment(line)
+
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            ("DB_PASSWORD=123456", "DB_PASSWORD=****"),
+            ("password=654321", "password=****"),
+            ("API_KEY=0xdeadbeef", "API_KEY=****"),
+            ("password: 4096", "password: ****"),
+            ("const password = 123456;", "const password = ****;"),
+        ],
+    )
+    def test_numeric_credentials_are_masked(self, line: str, expected: str) -> None:
+        text, fired = mask_line(line)
+        assert text == expected
+        assert "凭据赋值" in fired
+        assert looks_like_secret_assignment(line)
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "MAX_TOKEN=4096",
+            "TOKEN_LIMIT=3600",
+            "PASSWORD_LENGTH=64",
+            "MAX_PASSWORD_LENGTH=64",
+            "TOKEN_COUNT=3",
+            "PASSWORD_MIN_LENGTH=8",
+        ],
+    )
+    def test_numeric_count_keys_are_not_masked(self, line: str) -> None:
+        text, fired = mask_line(line)
+        assert text == line
+        assert fired == []
+        assert not looks_like_secret_assignment(line)
 
     @pytest.mark.parametrize(
         "line, expected",
@@ -94,6 +148,13 @@ class TestEnvAndUnquotedSecrets:
             ("password=abc", "password=****"),
             ("PASSWORD=abc", "PASSWORD=****"),
             ("_API_KEY=abc.def", "_API_KEY=****"),
+            ("DB_PASSWORD=abc,def", "DB_PASSWORD=****"),
+            ("password=abc;def", "password=****"),
+            ("password=abc(def", "password=****"),
+            ("password=abc[def", "password=****"),
+            ("password: ab(cd", "password: ****"),
+            ("password=abc(def)", "password=****"),
+            ("password=abc[def]", "password=****"),
             ('{"password": "hunter2"}', '{"password": "****"}'),
         ],
     )
@@ -141,9 +202,14 @@ class TestEnvAndUnquotedSecrets:
             "password: required",
             "token: invalid",
             "password: true",
+            "password = false",
+            "password = null",
+            "password = undefined",
+            "password = true",
+            "password = required",
+            "password = invalid",
             "password = password_hash",
             "token = token or default",
-            "password: 4096",
         ],
     )
     def test_non_secret_values_are_not_masked(self, line: str) -> None:
@@ -168,6 +234,64 @@ class TestEnvAndUnquotedSecrets:
         assert "supersecret" not in "\n".join(config.lines)
         assert "DB_PASSWORD=****" in "\n".join(config.lines)
         assert result.cleaned.mask_report.fired
+
+    def test_mask_report_and_w29_cover_fixed_cases(self, tmp_path: Path) -> None:
+        project = tmp_path / "proj"
+        positives = [
+            "DB_PASSWORD=123456",
+            "password=654321",
+            "API_KEY=0xdeadbeef",
+            "DB_PASSWORD=abc,def",
+            "password=abc;def",
+            "password=abc(def",
+            "password=abc[def",
+            "password: ab(cd",
+        ]
+        negatives = [
+            "verify(password=pw)",
+            "login(user=u, password=pwd)",
+            "db.query(User).filter_by(password=x)",
+            "const password = form.password;",
+            "const token = event.target.value;",
+            "password = auth.password",
+            "password = user_password",
+            "token = access_token",
+            "password = $DB_PASSWORD",
+            "os.getenv(PASSWORD)",
+            "config.password",
+            "password_hash",
+            "token = token or default",
+            "MAX_TOKEN=4096",
+            "TOKEN_LIMIT=3600",
+            "PASSWORD_LENGTH=64",
+        ]
+        write(project, "main.py", "\n".join(positives + negatives) + "\n")
+        built = build_materials(
+            project, "测试系统", "V1.0", output_dir=tmp_path / "out", render=False
+        )
+        assert built.pipeline is not None
+        source = next(f for f in built.pipeline.cleaned.files if f.rel_path == "main.py")
+        expected = [
+            "DB_PASSWORD=****",
+            "password=****",
+            "API_KEY=****",
+            "DB_PASSWORD=****",
+            "password=****",
+            "password=****",
+            "password=****",
+            "password: ****",
+            *negatives,
+        ]
+        assert list(source.lines) == expected
+        report = built.pipeline.cleaned.mask_report
+        assert report.total_replacements == len(positives)
+        assert report.rules == {"凭据赋值": len(positives)}
+        assert report.summary().startswith(f"已脱敏 {len(positives)} 行")
+        checks = [c for c in built.report.checks if c.check_id == "W-29"]
+        assert len(checks) == 1
+        assert checks[0].level is Level.WARN
+        assert checks[0].name == f"已脱敏 {len(positives)} 行敏感内容"
+        assert checks[0].detail == report.summary()
 
 
 def spans(*counts: int) -> list[FileSpan]:

@@ -207,6 +207,78 @@ _CODE_RECEIVERS = frozenset(
         "app",
         "client",
         "server",
+        "form",
+        "forms",
+        "event",
+        "events",
+        "target",
+        "currenttarget",
+        "document",
+        "window",
+        "location",
+        "navigator",
+        "history",
+        "localstorage",
+        "sessionstorage",
+        "router",
+        "route",
+        "controller",
+        "service",
+        "repository",
+        "repo",
+        "model",
+        "schema",
+        "table",
+        "collection",
+        "array",
+        "list",
+        "dict",
+        "mapping",
+        "map",
+        "set",
+        "record",
+        "entry",
+        "item",
+        "element",
+        "node",
+        "ref",
+        "obj",
+        "object",
+        "instance",
+        "entity",
+        "current",
+        "active",
+        "selected",
+        "query",
+        "result",
+        "output",
+        "input",
+        "source",
+        "destination",
+        "parent",
+        "child",
+        "module",
+        "exports",
+        "global",
+        "globalthis",
+        "core",
+        "http",
+        "https",
+        "axios",
+        "console",
+        "logger",
+        "log",
+        "orm",
+        "cookie",
+        "cookies",
+        "formdata",
+        "controls",
+        "field",
+        "fields",
+        "property",
+        "properties",
+        "member",
+        "members",
     }
 )
 _REFERENCE_PREFIXES = (
@@ -222,6 +294,13 @@ _REFERENCE_PREFIXES = (
     "validate_",
     "find_",
     "lookup_",
+    "compute_",
+    "calculate_",
+    "build_",
+    "make_",
+    "create_",
+    "derive_",
+    "extract_",
 )
 _REFERENCE_SUFFIXES = (
     "_hash",
@@ -238,16 +317,28 @@ _REFERENCE_SUFFIXES = (
     "_fn",
     "_func",
     "_key",
+    "_value",
+    "_token",
+    "_password",
+    "_pw",
+    "_pwd",
+    "_pass",
+    "_secret",
+    "_data",
+    "_result",
+    "_status",
+    "_method",
 )
 _STRING_PREFIXES = frozenset({"f", "r", "b", "u", "br", "rb", "fr", "rf", "t"})
-_ALLOWED_TRAILING = frozenset({",", ";", ")", "]", "}", '"', "'"})
 _LEADING_ASSIGNMENT_RE = re.compile(
     r"""^[A-Za-z_][A-Za-z0-9_.-]*\s*[:=](?!=)"""
 )
+_CODE_DECLARATION_RE = re.compile(r"\b(?:const|let|var)\s+$")
+_EXPRESSION_HEAD_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$.]*(?=\s*[\(\[])")
 
 _ASSIGNMENT_RE = re.compile(
     r"""(?<![\w.$])(?P<q>["']?)(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)(?P=q)"""
-    r"""\s*(?P<sep>[:=])(?!=)\s*(?P<value>"[^"\n]*"|'[^'\n]*'|[^\s"'`;,()\[\]{}]+)"""
+    r"""\s*(?P<sep>[:=])(?!=)\s*"""
 )
 
 
@@ -280,40 +371,251 @@ def _is_credential_key(key: str) -> bool:
     return not any(word in _KEY_REJECT_WORDS for word in words[:-1])
 
 
+def _is_plain_token_key(key: str) -> bool:
+    return _split_key_words(key) == ["token"]
+
+
+def _credential_nouns(key: str) -> frozenset[str]:
+    words = _split_key_words(key)
+    nouns = {
+        word
+        for word in words
+        if word in _PASSWORD_WORDS or word in _SECRET_WORDS or word in _TOKEN_WORDS or word == "key"
+    }
+    return frozenset(nouns or {words[-1]})
+
+
 def _is_masked_token(value: str) -> bool:
     trimmed = value.strip()
     return bool(trimmed) and trimmed.strip("*") == ""
 
 
-def _should_mask_unquoted_value(key: str, value: str, rest: str) -> bool:
-    if not value or _is_masked_token(value):
+def _looks_like_reference_identifier(identifier: str, key: str) -> bool:
+    stripped = identifier.lstrip("$")
+    if not stripped:
         return False
-    normalized = value.strip(".,;:!?").lower()
+    if len(stripped) == 1:
+        return True
+    lowered = stripped.lower()
+    tokens = _split_key_words(stripped)
+    nouns = _credential_nouns(key)
+    if any(token in nouns for token in tokens):
+        return True
+    if lowered in {
+        "password",
+        "passwd",
+        "pwd",
+        "pw",
+        "pass",
+        "passphrase",
+        "passcode",
+        "secret",
+        "credential",
+        "credentials",
+        "token",
+        "key",
+    }:
+        return True
+    if re.search(r"[a-z][A-Z]", stripped):
+        return True
+    if lowered in _CODE_RECEIVERS:
+        return True
+    if lowered.startswith(_REFERENCE_PREFIXES) or lowered.endswith(_REFERENCE_SUFFIXES):
+        return True
+    return any(token in _CODE_RECEIVERS for token in tokens)
+
+
+def _looks_like_attribute_chain(value: str, key: str) -> bool:
+    if not _DOTTED_IDENTIFIER_RE.fullmatch(value):
+        return False
+    if not value.startswith("eyJ") and any(
+        re.search(r"[a-z][A-Z]", segment) for segment in value.split(".")
+    ):
+        return True
+    key_nouns = _credential_nouns(key)
+    for segment in value.split("."):
+        lowered = segment.lower()
+        tokens = _split_key_words(segment)
+        if lowered in _CODE_RECEIVERS or any(token in _CODE_RECEIVERS for token in tokens):
+            return True
+        if any(token in key_nouns for token in tokens):
+            return True
+    return False
+
+
+def _scan_prefix_context(prefix: str) -> tuple[int, bool]:
+    depth = 0
+    quote: str | None = None
+    index = 0
+    while index < len(prefix):
+        char = prefix[index]
+        if quote is not None:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+        elif char in {"'", '"', "`"}:
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")" and depth > 0:
+            depth -= 1
+        index += 1
+    return depth, quote is not None
+
+
+def _read_quoted_value(line: str, start: int) -> tuple[str, int]:
+    quote = line[start]
+    index = start + 1
+    while index < len(line):
+        char = line[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == quote:
+            return line[start : index + 1], index + 1
+        index += 1
+    return "", start
+
+
+def _read_unquoted_value(
+    line: str, start: int, *, in_quote: bool, is_query: bool
+) -> tuple[str, int, bool]:
+    index = start
+    depth = 0
+    code_expression_hint = False
+    while index < len(line):
+        char = line[index]
+        if char.isspace():
+            break
+        if is_query and char == "&":
+            break
+        if char in {"'", '"', "`"}:
+            if in_quote:
+                break
+            if depth > 0:
+                code_expression_hint = True
+            break
+        if not in_quote:
+            if char in "([{":
+                depth += 1
+            elif char in ")]}" and depth > 0:
+                depth -= 1
+        index += 1
+    return line[start:index], index, code_expression_hint
+
+
+def _balanced_expression_head(value: str) -> str | None:
+    match = _EXPRESSION_HEAD_RE.match(value)
+    if match is None:
+        return None
+    opener_index = match.end()
+    if opener_index >= len(value):
+        return None
+    opener = value[opener_index]
+    if opener not in "([":
+        return None
+    closer = ")" if opener == "(" else "]"
+    depth = 0
+    quote: str | None = None
+    index = opener_index
+    while index < len(value):
+        char = value[index]
+        if quote is not None:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+        elif char in {"'", '"', "`"}:
+            quote = char
+        elif char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth == 0:
+                return match.group(0)
+        index += 1
+    return None
+
+
+def _looks_like_env_reference(name: str, key: str) -> bool:
+    if not _IDENTIFIER_RE.fullmatch(name):
+        return False
+    if name == name.upper() and any(char.isalpha() for char in name):
+        return True
+    return _looks_like_reference_identifier(name, key)
+
+
+def _rest_allows_mask(value: str, rest: str, *, is_query: bool) -> bool:
+    if not rest:
+        return True
+    if is_query and rest.startswith("&"):
+        return True
+    if rest.startswith(("'", '"', "`")):
+        return True
+    trimmed = rest.lstrip()
+    if not trimmed:
+        return True
+    if trimmed.startswith(("#", "//", "--")):
+        return True
+    if _LEADING_ASSIGNMENT_RE.match(trimmed):
+        return True
+    if value.endswith((";", ",")):
+        return True
+    return trimmed[0] in ")]}"
+
+
+def _should_mask_unquoted_value(
+    key: str,
+    value: str,
+    rest: str,
+    *,
+    code_declaration: bool = False,
+    spaced_equals: bool = False,
+    is_query: bool = False,
+    code_expression_hint: bool = False,
+    preserved_suffix: str = "",
+) -> bool:
+    if code_expression_hint or not value or _is_masked_token(value):
+        return False
+    core = value
+    if preserved_suffix and core.endswith(preserved_suffix):
+        core = core[: -len(preserved_suffix)]
+    if not core or _is_masked_token(core):
+        return False
+    if core.lower() in _STRING_PREFIXES and rest.startswith(("'", '"')):
+        return False
+    if not _rest_allows_mask(core, rest, is_query=is_query):
+        return False
+    normalized = core.strip(".,;:!?)]}").lower()
     if normalized in _NON_SECRET_VALUES:
         return False
+    if core.startswith("$"):
+        return not _looks_like_env_reference(core[1:], key)
     if _NUMERIC_RE.fullmatch(normalized):
+        return not _is_plain_token_key(key)
+    if code_declaration or (spaced_equals and preserved_suffix):
         return False
-    if rest:
-        if rest[0] in _ALLOWED_TRAILING:
-            if rest[0] in {'"', "'"} and value.lower() in _STRING_PREFIXES:
-                return False
-        elif not rest.startswith(("#", "//", "--")) and not _LEADING_ASSIGNMENT_RE.match(rest):
-            return False
-    if _IDENTIFIER_RE.fullmatch(value):
-        lowered = value.lower()
-        if lowered in _CODE_RECEIVERS:
-            return False
-        if lowered.startswith(_REFERENCE_PREFIXES):
-            return False
-        if lowered.endswith(_REFERENCE_SUFFIXES):
-            return False
-        key_words = _split_key_words(key)
-        last = key_words[-1] if key_words else ""
-        if last and (lowered == last or lowered.startswith(last + "_")):
+    if core[0] in "([{":
+        return False
+    expression_head = _balanced_expression_head(core)
+    if expression_head is not None:
+        first = expression_head.split(".", 1)[0].lower()
+        if (
+            spaced_equals
+            or "." in expression_head
+            or first in _CODE_RECEIVERS
+            or expression_head.lower().startswith(_REFERENCE_PREFIXES)
+            or _looks_like_reference_identifier(first, key)
+        ):
             return False
         return True
-    if _DOTTED_IDENTIFIER_RE.fullmatch(value):
-        return value.split(".", 1)[0].lower() not in _CODE_RECEIVERS
+    if _DOTTED_IDENTIFIER_RE.fullmatch(core):
+        return not _looks_like_attribute_chain(core, key)
+    if _IDENTIFIER_RE.fullmatch(core):
+        return not _looks_like_reference_identifier(core, key)
     return True
 
 
@@ -330,36 +632,57 @@ def _mask_credential_assignments(line: str) -> tuple[str, int]:
         if not _is_credential_key(key):
             position = match.start("key") + 1
             continue
-        value = match.group("value")
-        value_start = match.start("value") - match.start()
-        prefix = match.group(0)[:value_start]
+        value_start = match.end()
+        if value_start >= len(line):
+            position = match.start("key") + 1
+            continue
+        prefix = line[match.start() : value_start]
+        preceding = line[match.start() - 1] if match.start() > 0 else ""
+        is_query = preceding in {"?", "&"}
+        depth, in_quote = _scan_prefix_context(line[: match.start()])
+        separator = match.group("sep")
+        before_separator = line[match.end("key") : match.start("sep")]
+        after_separator = line[match.end("sep") : value_start]
+        spaced_equals = separator == "=" and bool(before_separator or after_separator)
+        code_declaration = bool(_CODE_DECLARATION_RE.search(line[: match.start("key")]))
         replacement: str | None = None
-        if value.startswith(('"', "'")):
-            quote = value[0]
-            inner = value[1:-1]
-            if inner and not _is_masked_token(inner):
-                replacement = f"{prefix}{quote}****{quote}"
-        else:
-            preceding = line[match.start() - 1] if match.start() > 0 else ""
-            suffix = ""
-            candidate = value
-            if preceding in {"?", "&"} and "&" in value:
-                candidate, suffix = value.split("&", 1)
-                suffix = "&" + suffix
-            rest = line[match.end() :].lstrip()
-            if _should_mask_unquoted_value(key, candidate, rest):
-                if suffix:
-                    masked_suffix, _ = _mask_credential_assignments(suffix)
-                    replacement = f"{prefix}****{masked_suffix}"
-                else:
-                    replacement = f"{prefix}****"
+        end = value_start
+        first = line[value_start]
+        if first in {'"', "'"}:
+            quoted, quote_end = _read_quoted_value(line, value_start)
+            if quoted:
+                quote = quoted[0]
+                inner = quoted[1:-1]
+                if inner and not _is_masked_token(inner):
+                    replacement = f"{prefix}{quote}****{quote}"
+                    end = quote_end
+        elif depth == 0 or in_quote:
+            value, value_end, code_hint = _read_unquoted_value(
+                line, value_start, in_quote=in_quote, is_query=is_query
+            )
+            rest = line[value_end:]
+            preserved_suffix = ""
+            if (code_declaration or (spaced_equals and rest == "")) and value.endswith(";"):
+                preserved_suffix = ";"
+            if value and _should_mask_unquoted_value(
+                key,
+                value,
+                rest,
+                code_declaration=code_declaration,
+                spaced_equals=spaced_equals,
+                is_query=is_query,
+                code_expression_hint=code_hint,
+                preserved_suffix=preserved_suffix,
+            ):
+                replacement = f"{prefix}****{preserved_suffix}"
+                end = value_end
         if replacement is None:
             position = match.start("key") + 1
             continue
         pieces.append(line[cursor : match.start()])
         pieces.append(replacement)
-        cursor = match.end()
-        position = match.end()
+        cursor = end
+        position = end
         count += 1
     if count == 0:
         return line, 0
