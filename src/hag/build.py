@@ -128,7 +128,7 @@ def build_materials(
             exclude_dirs=(
                 [out_resolved]
                 if out_resolved != root and out_resolved.is_relative_to(root)
-                else ()
+                else [official] if out_resolved == root else ()
             ),
             render=render,
             drop_cjk=drop_cjk,
@@ -245,7 +245,12 @@ def build_materials(
             result.cleaned.mask_report.summary(),
         )
     )
-    report.extend(check_selection_warnings(result.selection.warnings))
+    report.extend(
+        check_selection_warnings(
+            result.selection.warnings,
+            submits_everything=result.selection.mode.value == "all",
+        )
+    )
     # Compare what was drawn into the document against what the form will
     # carry. Both currently derive from the same argument, so this only fires
     # if a future change lets them drift apart — which is exactly the class of

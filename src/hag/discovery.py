@@ -77,6 +77,7 @@ SKIP_FILES = frozenset(
         "composer.lock",
         "Gemfile.lock",
         "go.sum",
+        "代码提取清单.json",
         ".DS_Store",
         "Thumbs.db",
     }
@@ -150,10 +151,87 @@ class SkipReason(str, Enum):
     UNREADABLE = "unreadable"
 
 
+_ENV_SOURCE_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".pyx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".mts",
+        ".cts",
+        ".vue",
+        ".svelte",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".kts",
+        ".scala",
+        ".groovy",
+        ".c",
+        ".h",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".hpp",
+        ".hh",
+        ".cs",
+        ".fs",
+        ".vb",
+        ".swift",
+        ".m",
+        ".mm",
+        ".rb",
+        ".php",
+        ".pl",
+        ".pm",
+        ".lua",
+        ".r",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".ps1",
+        ".psm1",
+        ".bat",
+        ".cmd",
+        ".sql",
+        ".dart",
+        ".ex",
+        ".exs",
+        ".erl",
+        ".clj",
+        ".hs",
+        ".ml",
+        ".nim",
+        ".zig",
+        ".v",
+        ".asm",
+        ".s",
+        ".html",
+        ".css",
+        ".scss",
+        ".less",
+    }
+)
+
+
 def _is_env_file(name: str) -> bool:
     """Environment files hold deployment credentials, not program source."""
     lowered = name.lower()
-    return lowered == ".env" or lowered.startswith(".env.") or lowered.endswith(".env")
+    if lowered in {".env", ".envrc", "env"}:
+        return True
+    if Path(lowered).suffix in _ENV_SOURCE_SUFFIXES:
+        return False
+    return (
+        lowered.startswith((".env.", ".envrc.", "env."))
+        or lowered.endswith(".env")
+        or ".env." in lowered
+    )
 
 
 @dataclass(frozen=True, slots=True)

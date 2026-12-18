@@ -25,7 +25,19 @@ def write(root: Path, rel: str, content: str) -> Path:
 
 
 class TestEnvAndUnquotedSecrets:
-    @pytest.mark.parametrize("name", [".env", ".env.local", ".env.production", "prod.env"])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            ".env",
+            ".env.local",
+            ".env.production",
+            "prod.env",
+            ".envrc",
+            "env",
+            "prod.env.local",
+            "config.env.dev",
+        ],
+    )
     def test_env_files_are_not_source(self, tmp_path: Path, name: str) -> None:
         write(tmp_path, name, "DB_PASSWORD=supersecret\n")
         write(tmp_path, "main.py", "x = 1\n")
@@ -33,6 +45,14 @@ class TestEnvAndUnquotedSecrets:
         assert [s.rel_path for s in result.sources] == ["main.py"]
         skipped = next(s for s in result.skipped if s.path.name == name)
         assert skipped.reason is SkipReason.SECRET
+
+    @pytest.mark.parametrize(
+        "name", ["env.py", "env.js", "env.ts", "environment.py", "config.env.py"]
+    )
+    def test_env_named_source_files_are_kept(self, tmp_path: Path, name: str) -> None:
+        write(tmp_path, name, "value = 1\n")
+        result = discover(tmp_path)
+        assert [s.rel_path for s in result.sources] == [name]
 
     @pytest.mark.parametrize(
         "line, expected",
@@ -62,6 +82,75 @@ class TestEnvAndUnquotedSecrets:
         text, fired = mask_line(line)
         assert text == line
         assert fired == []
+
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            ("password: my.secret.value", "password: ****"),
+            ("token: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig", "token: ****"),
+            ("password=abcd$efgh", "password=****"),
+            ("token=abcdef:ghij", "token=****"),
+            ("password=$ecret123", "password=****"),
+            ("password=abc", "password=****"),
+            ("PASSWORD=abc", "PASSWORD=****"),
+            ("_API_KEY=abc.def", "_API_KEY=****"),
+            ('{"password": "hunter2"}', '{"password": "****"}'),
+        ],
+    )
+    def test_unquoted_secret_values_are_masked_in_full(
+        self, line: str, expected: str
+    ) -> None:
+        text, fired = mask_line(line)
+        assert text == expected
+        assert "凭据赋值" in fired
+
+    def test_jwt_url_credentials_and_auth_header_are_masked(self) -> None:
+        jwt_line = 'const payload = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig";'
+        text, fired = mask_line(jwt_line)
+        assert "eyJhbGciOiJIUzI1NiJ9" not in text
+        assert "JWT" in fired
+
+        url_line = "DATABASE_URL=postgres://user:supersecret@localhost/db"
+        text, fired = mask_line(url_line)
+        assert text == "DATABASE_URL=postgres://user:****@localhost/db"
+        assert "supersecret" not in text
+        assert "URL凭据" in fired
+
+        query_line = 'url = "https://x.test?token=abc.def&page=2"'
+        text, fired = mask_line(query_line)
+        assert text == 'url = "https://x.test?token=****&page=2"'
+        assert "凭据赋值" in fired
+
+        multi_query = "https://x.test?token=abc.def&password=supersecret&page=2"
+        text, fired = mask_line(multi_query)
+        assert text == "https://x.test?token=****&password=****&page=2"
+        assert "supersecret" not in text
+        assert "凭据赋值" in fired
+
+        header = "Authorization: Bearer abcdef123456"
+        text, fired = mask_line(header)
+        assert text == "Authorization: Bearer ****"
+        assert "认证头" in fired
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "MAX_TOKEN=4096",
+            "MAX_PASSWORD_LENGTH=64",
+            "TOKEN_LIMIT=3600",
+            "password: required",
+            "token: invalid",
+            "password: true",
+            "password = password_hash",
+            "token = token or default",
+            "password: 4096",
+        ],
+    )
+    def test_non_secret_values_are_not_masked(self, line: str) -> None:
+        text, fired = mask_line(line)
+        assert text == line
+        assert fired == []
+        assert not looks_like_secret_assignment(line)
 
     def test_env_file_never_enters_material_and_secret_is_masked(
         self, tmp_path: Path
@@ -151,6 +240,22 @@ class TestThirtyPlusThirtyPages:
         assert checks[0].level is Level.WARN
         assert built.pipeline.selection.warnings[0] in checks[0].detail
 
+    def test_all_pages_submission_wording_matches_selection_mode(
+        self, tmp_path: Path
+    ) -> None:
+        project = tmp_path / "proj"
+        write(project, "main.py", "\n".join(f"x{i} = {i}" for i in range(100)) + "\n")
+        built = build_materials(
+            project, "测试系统", "V1.0", output_dir=tmp_path / "out", render=False
+        )
+        assert built.pipeline is not None
+        assert built.pipeline.selection.mode.value == "all"
+        checks = [c for c in built.report.checks if c.check_id == "W-30"]
+        assert checks
+        assert checks[0].level is Level.PASS
+        assert "全量提交" in checks[0].name
+        assert "前 30 页 + 后 30 页" not in checks[0].name
+
 
 class TestMediumRisks:
     def test_all_comment_file_does_not_block_small_project(self, tmp_path: Path) -> None:
@@ -183,6 +288,23 @@ class TestMediumRisks:
         paths = [s.rel_path for s in second.pipeline.discovery.sources]
         assert not any(path.startswith("custom_out/") for path in paths)
         assert len(paths) == 10
+
+    def test_project_root_output_dir_is_not_reingested(self, tmp_path: Path) -> None:
+        project = tmp_path / "proj"
+        for i in range(3):
+            write(project, f"src/module{i}.ts", f"const value{i} = {i};\n")
+        first = build_materials(
+            project, "测试系统", "V1.0", output_dir=project, render=False
+        )
+        second = build_materials(
+            project, "测试系统", "V1.0", output_dir=project, render=False
+        )
+        assert first.pipeline is not None
+        assert second.pipeline is not None
+        paths = [s.rel_path for s in second.pipeline.discovery.sources]
+        assert sorted(paths) == ["src/module0.ts", "src/module1.ts", "src/module2.ts"]
+        assert "代码提取清单.json" not in paths
+        assert not any(path.startswith("正式资料/") for path in paths)
 
     def test_invalid_enum_returns_error_instead_of_raising(self) -> None:
         checked = check_fields({"category": "不存在的分类"})

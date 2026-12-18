@@ -544,9 +544,13 @@ def check_masking(masked_rows: int, summary: str) -> list[Check]:
     ]
 
 
-def check_selection_warnings(warnings: Sequence[str]) -> list[Check]:
+def check_selection_warnings(
+    warnings: Sequence[str], *, submits_everything: bool = False
+) -> list[Check]:
     """Surface selection notes that would otherwise stay only in the manifest."""
     if not warnings:
+        if submits_everything:
+            return [Check("W-30", Level.PASS, "不足 60 页，全量提交")]
         return [Check("W-30", Level.PASS, "选材满足前 30 页 + 后 30 页约束")]
     return [
         Check(
