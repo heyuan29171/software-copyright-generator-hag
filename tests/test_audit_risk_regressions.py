@@ -9,7 +9,7 @@ import pytest
 from hag.audit import Level
 from hag.build import build_materials
 from hag.discovery import SkipReason, discover
-from hag.masking import looks_like_secret_assignment, mask_line
+from hag.masking import MaskReport, looks_like_secret_assignment, mask_line
 from hag.official import verify_official
 from hag.pipeline import run_code_pipeline
 from hag.render_pdf import HeaderSpec
@@ -442,3 +442,450 @@ class TestMediumRisks:
         )
         assert generated["ok"] is False
         assert "category" in generated["error"]
+
+
+def _mask_with_report(
+    lines: list[str], *, path: str = "main.py"
+) -> tuple[list[tuple[str, list[str]]], MaskReport]:
+    report = MaskReport()
+    outcomes: list[tuple[str, list[str]]] = []
+    for line_no, line in enumerate(lines, start=1):
+        masked, fired = mask_line(line)
+        outcomes.append((masked, fired))
+        if fired:
+            report.record(path, line_no, fired)
+    return outcomes, report
+
+
+class TestParenthesizedCredentialLiterals:
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            ("login(password=123456)", "login(password=****)"),
+            (
+                "db.query(User).filter_by(password=123456)",
+                "db.query(User).filter_by(password=****)",
+            ),
+            ("Client(token=0xdeadbeef)", "Client(token=****)"),
+        ],
+    )
+    def test_call_parenthesized_literals_are_masked(
+        self, line: str, expected: str
+    ) -> None:
+        text, fired = mask_line(line)
+        assert text == expected
+        assert "凭据赋值" in fired
+        assert looks_like_secret_assignment(line)
+
+    def test_parenthesized_literal_credentials_enter_mask_report(self) -> None:
+        lines = [
+            "login(password=123456)",
+            "db.query(User).filter_by(password=123456)",
+            "Client(token=0xdeadbeef)",
+        ]
+        outcomes, report = _mask_with_report(lines)
+        assert [fired for _, fired in outcomes] == [
+            ["凭据赋值"],
+            ["凭据赋值"],
+            ["凭据赋值"],
+        ]
+        assert report.fired
+        assert report.total_replacements == 3
+        assert report.rules == {"凭据赋值": 3}
+        assert report.samples == [("main.py", 1), ("main.py", 2), ("main.py", 3)]
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "verify(password=pw)",
+            "login(user=u, password=pwd)",
+            "db.query(User).filter_by(password=x)",
+            "Client(token=access_token)",
+        ],
+    )
+    def test_call_parenthesized_variable_references_stay_unchanged(
+        self, line: str
+    ) -> None:
+        text, fired = mask_line(line)
+        assert text == line
+        assert fired == []
+        assert not looks_like_secret_assignment(line)
+        outcomes, report = _mask_with_report([line])
+        assert outcomes == [(line, [])]
+        assert not report.fired
+
+
+class TestQuotedCredentialVariants:
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            ("password=`abc123`", "password=`****`"),
+            ("const password = `abc123`;", "const password = `****`;"),
+        ],
+    )
+    def test_backtick_literals_are_masked(self, line: str, expected: str) -> None:
+        text, fired = mask_line(line)
+        assert text == expected
+        assert "abc123" not in text
+        assert "凭据赋值" in fired
+        assert looks_like_secret_assignment(line)
+
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            ('password = """abc123"""', 'password = """****"""'),
+            ("password = '''abc123'''", "password = '''****'''"),
+        ],
+    )
+    def test_triple_quoted_literals_are_masked(
+        self, line: str, expected: str
+    ) -> None:
+        text, fired = mask_line(line)
+        assert text == expected
+        assert "abc123" not in text
+        assert "凭据赋值" in fired
+        assert looks_like_secret_assignment(line)
+
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            ('password = f"abc123"', 'password = f"****"'),
+            ('password = r"abc123"', 'password = r"****"'),
+            ('password = b"abc123"', 'password = b"****"'),
+            ('password = u"abc123"', 'password = u"****"'),
+        ],
+    )
+    def test_prefixed_literals_are_masked(self, line: str, expected: str) -> None:
+        text, fired = mask_line(line)
+        assert text == expected
+        assert "abc123" not in text
+        assert "凭据赋值" in fired
+        assert looks_like_secret_assignment(line)
+
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            (r'password=\"abc123\"', r'password=\"****\"'),
+            (
+                r'env_line = "DB_PASSWORD=\"abc123\""',
+                r'env_line = "DB_PASSWORD=\"****\""',
+            ),
+        ],
+    )
+    def test_escaped_quote_literals_are_masked(
+        self, line: str, expected: str
+    ) -> None:
+        text, fired = mask_line(line)
+        assert text == expected
+        assert "abc123" not in text
+        assert "凭据赋值" in fired
+        assert looks_like_secret_assignment(line)
+
+    def test_quoted_credential_variants_enter_mask_report(self) -> None:
+        lines = [
+            "password=`abc123`",
+            'password = f"abc123"',
+            'password = """abc123"""',
+            r'password=\"abc123\"',
+        ]
+        outcomes, report = _mask_with_report(lines)
+        assert all("abc123" not in masked for masked, _ in outcomes)
+        assert all("凭据赋值" in fired for _, fired in outcomes)
+        assert report.fired
+        assert report.total_replacements == 4
+        assert report.rules == {"凭据赋值": 4}
+        assert report.summary() == "已脱敏 4 行：凭据赋值 4 处"
+
+
+class TestExistingBoundariesRemainIntact:
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "MAX_TOKEN=4096",
+            "TOKEN_LIMIT=3600",
+            "PASSWORD_LENGTH=64",
+            "MAX_PASSWORD_LENGTH=64",
+            "TOKEN_COUNT=3",
+            "PASSWORD_MIN_LENGTH=8",
+        ],
+    )
+    def test_count_keys_stay_unchanged(self, line: str) -> None:
+        text, fired = mask_line(line)
+        assert text == line
+        assert fired == []
+        assert not looks_like_secret_assignment(line)
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "verify(password=pw)",
+            "login(user=u, password=pwd)",
+            "db.query(User).filter_by(password=x)",
+            "const password = form.password;",
+            "const token = event.target.value;",
+            "password = auth.password",
+            "password = user_password",
+            "token = access_token",
+            "password = $DB_PASSWORD",
+            "os.getenv(PASSWORD)",
+            "config.password",
+            "password_hash",
+            "token = token or default",
+            "password = true",
+            "password = false",
+            "password = null",
+            "password = undefined",
+            "password = required",
+            "password = invalid",
+        ],
+    )
+    def test_code_references_and_states_stay_unchanged(self, line: str) -> None:
+        text, fired = mask_line(line)
+        assert text == line
+        assert fired == []
+        assert not looks_like_secret_assignment(line)
+
+    def test_standard_jwt_is_still_masked(self) -> None:
+        line = 'const payload = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig";'
+        text, fired = mask_line(line)
+        assert text == 'const payload = "****";'
+        assert "eyJhbGciOiJIUzI1NiJ9" not in text
+        assert "JWT" in fired
+        assert not looks_like_secret_assignment(line)
+        _, report = _mask_with_report([line])
+        assert report.fired
+        assert report.total_replacements == 1
+        assert report.rules == {"JWT": 1}
+
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            ("password: my.secret.value", "password: ****"),
+            ("password=abcd$efgh", "password=****"),
+            ("token=abcdef:ghij", "token=****"),
+            ("password=$ecret123", "password=****"),
+            ("_API_KEY=abc.def", "_API_KEY=****"),
+            ("DB_PASSWORD=abc,def", "DB_PASSWORD=****"),
+            ("password=abc;def", "password=****"),
+            ("password=abc(def", "password=****"),
+            ("password=abc[def", "password=****"),
+            ("password: ab(cd", "password: ****"),
+            ("password=abc(def)", "password=****"),
+            ("password=abc[def]", "password=****"),
+            ("token: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig", "token: ****"),
+            ('{"password": "hunter2"}', '{"password": "****"}'),
+        ],
+    )
+    def test_legacy_value_boundaries_still_mask(
+        self, line: str, expected: str
+    ) -> None:
+        text, fired = mask_line(line)
+        assert text == expected
+        assert "凭据赋值" in fired
+        assert looks_like_secret_assignment(line)
+
+
+class TestQuotedAuthorizationHeaders:
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            ("Authorization: 'Bearer abc123'", "Authorization: 'Bearer ****'"),
+            ('Authorization: "Bearer abc123"', 'Authorization: "Bearer ****"'),
+            ("Authorization = 'Bearer abc123'", "Authorization = 'Bearer ****'"),
+            (
+                "headers = {'Authorization': 'Bearer abc123'}",
+                "headers = {'Authorization': 'Bearer ****'}",
+            ),
+            (
+                'headers = {"Authorization": "Bearer abc123"}',
+                'headers = {"Authorization": "Bearer ****"}',
+            ),
+            (
+                'headers = dict(Authorization="Bearer abc123")',
+                'headers = dict(Authorization="Bearer ****")',
+            ),
+        ],
+    )
+    def test_quoted_authorization_and_headers_are_masked(
+        self, line: str, expected: str
+    ) -> None:
+        text, fired = mask_line(line)
+        assert text == expected
+        assert "abc123" not in text
+        assert "Bearer ****" in text
+        assert "认证头" in fired
+
+    def test_quoted_authorization_headers_enter_mask_report(self) -> None:
+        lines = [
+            "Authorization: 'Bearer abc123'",
+            'Authorization: "Bearer abc123"',
+            'headers = {"Authorization": "Bearer abc123"}',
+        ]
+        outcomes, report = _mask_with_report(lines)
+        assert all("认证头" in fired for _, fired in outcomes)
+        assert report.fired
+        assert report.total_replacements == 3
+        assert report.rules == {"认证头": 3}
+
+
+class TestSeparatorAndSameLineAssignments:
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            ("password=abc123;", "password=****;"),
+            ("password=abc123,", "password=****,"),
+            ("password=abc123; next=1", "password=****; next=1"),
+            ("password=abc123, next=1", "password=****, next=1"),
+            (
+                "DB_PASSWORD=abc123; MAX_TOKEN=4096",
+                "DB_PASSWORD=****; MAX_TOKEN=4096",
+            ),
+            (
+                "DB_PASSWORD=abc123;MAX_TOKEN=4096",
+                "DB_PASSWORD=****;MAX_TOKEN=4096",
+            ),
+        ],
+    )
+    def test_trailing_separators_and_same_line_assignments_are_preserved(
+        self, line: str, expected: str
+    ) -> None:
+        text, fired = mask_line(line)
+        assert text == expected
+        assert "abc123" not in text
+        assert "凭据赋值" in fired
+        assert looks_like_secret_assignment(line)
+
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            ("password=abc;def", "password=****"),
+            ("password=abc,def", "password=****"),
+        ],
+    )
+    def test_embedded_separators_still_mask_whole_value(
+        self, line: str, expected: str
+    ) -> None:
+        text, fired = mask_line(line)
+        assert text == expected
+        assert "凭据赋值" in fired
+        assert looks_like_secret_assignment(line)
+
+    def test_separator_cases_enter_mask_report(self) -> None:
+        lines = [
+            "password=abc123;",
+            "password=abc123; next=1",
+            "DB_PASSWORD=abc123;MAX_TOKEN=4096",
+        ]
+        outcomes, report = _mask_with_report(lines)
+        assert [masked for masked, _ in outcomes] == [
+            "password=****;",
+            "password=****; next=1",
+            "DB_PASSWORD=****;MAX_TOKEN=4096",
+        ]
+        assert report.fired
+        assert report.total_replacements == 3
+        assert report.rules == {"凭据赋值": 3}
+
+
+class TestEnvironmentReferencesArePreserved:
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "password: ${DB_PASSWORD}",
+            "password=${DB_PASSWORD}",
+            'password="$DB_PASSWORD"',
+            "password='$DB_PASSWORD'",
+            'password="${DB_PASSWORD}"',
+            "password='$(printenv DB_PASSWORD)'",
+            'password="$(printenv DB_PASSWORD)"',
+            "password = $DB_PASSWORD",
+        ],
+    )
+    def test_environment_references_stay_unchanged(self, line: str) -> None:
+        text, fired = mask_line(line)
+        assert text == line
+        assert fired == []
+        assert not looks_like_secret_assignment(line)
+
+    def test_environment_references_do_not_enter_mask_report(self) -> None:
+        lines = [
+            "password: ${DB_PASSWORD}",
+            'password="$DB_PASSWORD"',
+            "password='$(printenv DB_PASSWORD)'",
+        ]
+        outcomes, report = _mask_with_report(lines)
+        assert outcomes == [(line, []) for line in lines]
+        assert not report.fired
+        assert report.total_replacements == 0
+        assert report.rules == {}
+        assert report.samples == []
+        assert report.summary() == "未发现需要脱敏的内容"
+
+
+class TestCommentsAndAnnotations:
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            ("password=abc123 /* comment */", "password=**** /* comment */"),
+            ("password=abc123 (legacy)", "password=**** (legacy)"),
+            ("DB_PASSWORD=abc123 [prod]", "DB_PASSWORD=**** [prod]"),
+            ("// (password=abc123)", "// (password=****)"),
+            ("# (password=abc123)", "# (password=****)"),
+            ("-- (password=abc123)", "-- (password=****)"),
+            ("/* ( */ password=abc123", "/* ( */ password=****"),
+        ],
+    )
+    def test_block_comments_annotations_and_comment_parentheses_are_masked(
+        self, line: str, expected: str
+    ) -> None:
+        text, fired = mask_line(line)
+        assert text == expected
+        assert "abc123" not in text
+        assert "凭据赋值" in fired
+        assert looks_like_secret_assignment(line)
+
+    def test_comment_and_annotation_cases_enter_mask_report(self) -> None:
+        lines = [
+            "password=abc123 /* comment */",
+            "password=abc123 (legacy)",
+            "DB_PASSWORD=abc123 [prod]",
+            "// (password=abc123)",
+        ]
+        outcomes, report = _mask_with_report(lines)
+        assert all("凭据赋值" in fired for _, fired in outcomes)
+        assert report.fired
+        assert report.total_replacements == 4
+        assert report.rules == {"凭据赋值": 4}
+
+
+class TestAttributeChainsArePreserved:
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "token = credentials.value",
+            "password = foo.bar.baz",
+            "password = credentials.pass",
+            "token = oauth.access",
+            "password = auth.password",
+            "password = config.password",
+            "password = user.profile.password",
+        ],
+    )
+    def test_attribute_chains_stay_unchanged(self, line: str) -> None:
+        text, fired = mask_line(line)
+        assert text == line
+        assert fired == []
+        assert not looks_like_secret_assignment(line)
+
+    def test_attribute_chains_do_not_enter_mask_report(self) -> None:
+        lines = [
+            "token = credentials.value",
+            "password = foo.bar.baz",
+            "password = credentials.pass",
+            "token = oauth.access",
+        ]
+        outcomes, report = _mask_with_report(lines)
+        assert outcomes == [(line, []) for line in lines]
+        assert not report.fired
+        assert report.total_replacements == 0
+        assert report.rules == {}

@@ -167,6 +167,10 @@ _CODE_RECEIVERS = frozenset(
     {
         "config",
         "cfg",
+        "auth",
+        "oauth",
+        "credential",
+        "credentials",
         "settings",
         "options",
         "opts",
@@ -330,10 +334,11 @@ _REFERENCE_SUFFIXES = (
     "_method",
 )
 _STRING_PREFIXES = frozenset({"f", "r", "b", "u", "br", "rb", "fr", "rf", "t"})
+_QUOTE_CHARS = frozenset({"'", '"', "`"})
 _LEADING_ASSIGNMENT_RE = re.compile(
-    r"""^[A-Za-z_][A-Za-z0-9_.-]*\s*[:=](?!=)"""
+    r"""^(?:["'][A-Za-z_][A-Za-z0-9_.-]*["']|[A-Za-z_][A-Za-z0-9_.-]*)"""
+    r"""\s*[:=](?!=)"""
 )
-_CODE_DECLARATION_RE = re.compile(r"\b(?:const|let|var)\s+$")
 _EXPRESSION_HEAD_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$.]*(?=\s*[\(\[])")
 
 _ASSIGNMENT_RE = re.compile(
@@ -369,10 +374,6 @@ def _is_credential_key(key: str) -> bool:
     ):
         return False
     return not any(word in _KEY_REJECT_WORDS for word in words[:-1])
-
-
-def _is_plain_token_key(key: str) -> bool:
-    return _split_key_words(key) == ["token"]
 
 
 def _credential_nouns(key: str) -> frozenset[str]:
@@ -425,63 +426,246 @@ def _looks_like_reference_identifier(identifier: str, key: str) -> bool:
     return any(token in _CODE_RECEIVERS for token in tokens)
 
 
+_ATTRIBUTE_SECRET_MARKERS = _PASSWORD_WORDS | {"secret", "token", "key"}
+
+
 def _looks_like_attribute_chain(value: str, key: str) -> bool:
     if not _DOTTED_IDENTIFIER_RE.fullmatch(value):
         return False
-    if not value.startswith("eyJ") and any(
-        re.search(r"[a-z][A-Z]", segment) for segment in value.split(".")
-    ):
+    if value.startswith("eyJ"):
+        return False
+    segments = value.split(".")
+    lowered = [segment.lower() for segment in segments]
+    if any(re.search(r"[a-z][A-Z]", segment) for segment in segments):
+        return True
+    if any(segment in _CODE_RECEIVERS for segment in lowered):
         return True
     key_nouns = _credential_nouns(key)
-    for segment in value.split("."):
-        lowered = segment.lower()
-        tokens = _split_key_words(segment)
-        if lowered in _CODE_RECEIVERS or any(token in _CODE_RECEIVERS for token in tokens):
-            return True
-        if any(token in key_nouns for token in tokens):
-            return True
+    if any(segment in key_nouns for segment in lowered):
+        return True
+    if len(segments) >= 3:
+        return not any(
+            segment in _ATTRIBUTE_SECRET_MARKERS for segment in lowered[1:-1]
+        )
     return False
+
+
+def _starts_line_comment(text: str, index: int) -> bool:
+    if index == 0:
+        return True
+    previous = text[index - 1]
+    return previous.isspace() or previous in ";,(){}[]="
 
 
 def _scan_prefix_context(prefix: str) -> tuple[int, bool]:
     depth = 0
     quote: str | None = None
+    block_comment = False
+    line_comment = False
     index = 0
     while index < len(prefix):
         char = prefix[index]
+        if line_comment:
+            if char in "([{":
+                depth += 1
+            elif char in ")]}" and depth > 0:
+                depth -= 1
+            index += 1
+            continue
+        if block_comment:
+            if prefix.startswith("*/", index):
+                block_comment = False
+                index += 2
+                continue
+            if char in "([{":
+                depth += 1
+            elif char in ")]}" and depth > 0:
+                depth -= 1
+            index += 1
+            continue
+        if quote is not None:
+            if char == "\\":
+                index += 2
+                continue
+            if prefix.startswith(quote, index):
+                index += len(quote)
+                quote = None
+                continue
+            index += 1
+            continue
+        if prefix.startswith("/*", index):
+            block_comment = True
+            index += 2
+            continue
+        if prefix.startswith("//", index) and _starts_line_comment(prefix, index):
+            line_comment = True
+            index += 2
+            continue
+        if char == "#" and _starts_line_comment(prefix, index):
+            line_comment = True
+            index += 1
+            continue
+        if prefix.startswith("--", index) and _starts_line_comment(prefix, index):
+            line_comment = True
+            index += 2
+            continue
+        if char in _QUOTE_CHARS:
+            if prefix.startswith(char * 3, index):
+                quote = char * 3
+                index += 3
+                continue
+            quote = char
+            index += 1
+            continue
+        if char in "([{":
+            depth += 1
+        elif char in ")]}" and depth > 0:
+            depth -= 1
+        index += 1
+    return depth, quote is not None
+
+
+@dataclass(frozen=True, slots=True)
+class _QuotedLiteral:
+    prefix: str
+    opener: str
+    closer: str
+    content: str
+    end: int
+    is_fstring: bool = False
+    is_backtick: bool = False
+
+
+def _read_quoted_value(line: str, start: int) -> _QuotedLiteral | None:
+    if start >= len(line):
+        return None
+    if (
+        line[start] == "\\"
+        and start + 1 < len(line)
+        and line[start + 1] in _QUOTE_CHARS
+    ):
+        delimiter = line[start : start + 2]
+        close = line.find(delimiter, start + 2)
+        if close != -1:
+            return _QuotedLiteral(
+                "",
+                delimiter,
+                delimiter,
+                line[start + 2 : close],
+                close + 2,
+                is_backtick=line[start + 1] == "`",
+            )
+        return _QuotedLiteral(
+            "",
+            delimiter,
+            "",
+            line[start + 2 :],
+            len(line),
+            is_backtick=line[start + 1] == "`",
+        )
+    prefix = ""
+    quote_pos = start
+    if (
+        start + 2 < len(line)
+        and line[start : start + 2].lower() in _STRING_PREFIXES
+        and line[start + 2] in _QUOTE_CHARS
+    ):
+        prefix = line[start : start + 2]
+        quote_pos = start + 2
+    elif (
+        start + 1 < len(line)
+        and line[start].lower() in _STRING_PREFIXES
+        and line[start + 1] in _QUOTE_CHARS
+    ):
+        prefix = line[start]
+        quote_pos = start + 1
+    if quote_pos >= len(line) or line[quote_pos] not in _QUOTE_CHARS:
+        return None
+    quote = line[quote_pos]
+    delimiter = quote * 3 if line.startswith(quote * 3, quote_pos) else quote
+    content_start = quote_pos + len(delimiter)
+    index = content_start
+    while index < len(line):
+        char = line[index]
+        if char == "\\":
+            index += 2
+            continue
+        if line.startswith(delimiter, index):
+            return _QuotedLiteral(
+                prefix,
+                delimiter,
+                delimiter,
+                line[content_start:index],
+                index + len(delimiter),
+                is_fstring="f" in prefix.lower(),
+                is_backtick=quote == "`",
+            )
+        index += 1
+    return _QuotedLiteral(
+        prefix,
+        delimiter,
+        "",
+        line[content_start:],
+        len(line),
+        is_fstring="f" in prefix.lower(),
+        is_backtick=quote == "`",
+    )
+
+
+def _read_balanced_parentheses(line: str, open_index: int) -> int | None:
+    depth = 0
+    quote: str | None = None
+    index = open_index
+    while index < len(line):
+        char = line[index]
         if quote is not None:
             if char == "\\":
                 index += 2
                 continue
             if char == quote:
                 quote = None
-        elif char in {"'", '"', "`"}:
+        elif char in _QUOTE_CHARS:
             quote = char
         elif char == "(":
             depth += 1
-        elif char == ")" and depth > 0:
+        elif char == ")":
             depth -= 1
+            if depth == 0:
+                return index + 1
         index += 1
-    return depth, quote is not None
+    return None
 
 
-def _read_quoted_value(line: str, start: int) -> tuple[str, int]:
-    quote = line[start]
-    index = start + 1
-    while index < len(line):
-        char = line[index]
-        if char == "\\":
-            index += 2
-            continue
-        if char == quote:
-            return line[start : index + 1], index + 1
-        index += 1
-    return "", start
+def _is_value_delimiter(line: str, index: int) -> bool:
+    next_index = index + 1
+    if next_index >= len(line):
+        return True
+    next_char = line[next_index]
+    if next_char.isspace() or next_char in ")]}":
+        return True
+    rest = line[next_index:]
+    if rest.startswith(("/*", "//", "--")) or next_char == "#":
+        return True
+    return bool(_LEADING_ASSIGNMENT_RE.match(rest))
 
 
 def _read_unquoted_value(
-    line: str, start: int, *, in_quote: bool, is_query: bool
+    line: str,
+    start: int,
+    *,
+    in_quote: bool,
+    is_query: bool,
+    prefix_depth: int,
 ) -> tuple[str, int, bool]:
+    if line.startswith("${{", start):
+        close = line.find("}}", start + 3)
+        end = len(line) if close == -1 else close + 2
+        return line[start:end], end, False
+    if line.startswith("$(", start):
+        end = _read_balanced_parentheses(line, start + 1)
+        if end is None:
+            end = len(line)
+        return line[start:end], end, False
     index = start
     depth = 0
     code_expression_hint = False
@@ -491,17 +675,33 @@ def _read_unquoted_value(
             break
         if is_query and char == "&":
             break
-        if char in {"'", '"', "`"}:
+        if depth == 0:
+            if char == "/" and index + 1 < len(line) and line[index + 1] == "*":
+                break
+            if char == "*" and index + 1 < len(line) and line[index + 1] == "/":
+                break
+            if (
+                char == "/"
+                and index + 1 < len(line)
+                and line[index + 1] == "/"
+                and (index + 2 >= len(line) or line[index + 2].isspace())
+            ):
+                break
+            if char in ";," and _is_value_delimiter(line, index):
+                break
+        if char in _QUOTE_CHARS:
             if in_quote:
                 break
             if depth > 0:
                 code_expression_hint = True
             break
-        if not in_quote:
-            if char in "([{":
-                depth += 1
-            elif char in ")]}" and depth > 0:
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth > 0:
                 depth -= 1
+            elif prefix_depth > 0:
+                break
         index += 1
     return line[start:index], index, code_expression_hint
 
@@ -528,7 +728,7 @@ def _balanced_expression_head(value: str) -> str | None:
                 continue
             if char == quote:
                 quote = None
-        elif char in {"'", '"', "`"}:
+        elif char in _QUOTE_CHARS:
             quote = char
         elif char == opener:
             depth += 1
@@ -548,23 +748,133 @@ def _looks_like_env_reference(name: str, key: str) -> bool:
     return _looks_like_reference_identifier(name, key)
 
 
-def _rest_allows_mask(value: str, rest: str, *, is_query: bool) -> bool:
+def _is_env_reference_literal(value: str, key: str) -> bool:
+    candidate = value.strip()
+    if not candidate:
+        return False
+    if candidate.startswith("${{") and candidate.endswith("}}"):
+        inner = candidate[3:-2].strip()
+        return bool(inner) and not any(q in inner for q in _QUOTE_CHARS)
+    if candidate.startswith("{{") and candidate.endswith("}}"):
+        inner = candidate[2:-2].strip()
+        return bool(inner) and not any(q in inner for q in _QUOTE_CHARS)
+    if candidate.startswith("${") and candidate.endswith("}"):
+        inner = candidate[2:-1].strip()
+        return bool(_IDENTIFIER_RE.fullmatch(inner))
+    if candidate.startswith("$(") and candidate.endswith(")"):
+        inner = candidate[2:-1].strip()
+        return bool(inner) and not any(q in inner for q in _QUOTE_CHARS)
+    if candidate.startswith("$env:"):
+        return bool(_IDENTIFIER_RE.fullmatch(candidate[5:]))
+    if (
+        len(candidate) >= 2
+        and candidate.startswith("%")
+        and candidate.endswith("%")
+    ):
+        return _looks_like_env_reference(candidate[1:-1], key)
+    if candidate.startswith("$"):
+        return _looks_like_env_reference(candidate[1:], key)
+    return False
+
+
+def _find_matching_brace(text: str, start: int) -> int | None:
+    depth = 1
+    quote: str | None = None
+    index = start
+    while index < len(text):
+        char = text[index]
+        if quote is not None:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+        elif char in _QUOTE_CHARS:
+            quote = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return None
+
+
+def _is_pure_variable_expression(expression: str) -> bool:
+    candidate = expression.strip()
+    if not candidate or any(q in candidate for q in _QUOTE_CHARS):
+        return False
+    cut = len(candidate)
+    for marker in ("!", ":"):
+        position = candidate.find(marker)
+        if position != -1:
+            cut = min(cut, position)
+    candidate = candidate[:cut].strip()
+    if not candidate:
+        return False
+    return bool(
+        re.fullmatch(
+            r"[A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*)*",
+            candidate,
+        )
+    )
+
+
+def _is_pure_interpolation_template(content: str, opener: str) -> bool:
+    index = 0
+    saw_expression = False
+    while index < len(content):
+        if content[index].isspace():
+            index += 1
+            continue
+        if opener == "{" and content.startswith("{{", index):
+            return False
+        if not content.startswith(opener, index):
+            return False
+        expression_start = index + len(opener)
+        expression_end = _find_matching_brace(content, expression_start)
+        if expression_end is None:
+            return False
+        expression = content[expression_start : expression_end - 1]
+        if not _is_pure_variable_expression(expression):
+            return False
+        saw_expression = True
+        index = expression_end
+    return saw_expression
+
+
+def _is_pure_template_literal(content: str, literal: _QuotedLiteral) -> bool:
+    if literal.is_backtick:
+        return _is_pure_interpolation_template(content, "${")
+    if literal.is_fstring:
+        return _is_pure_interpolation_template(content, "{")
+    return False
+
+
+def _rest_allows_mask(rest: str, *, is_query: bool) -> bool:
     if not rest:
         return True
     if is_query and rest.startswith("&"):
         return True
-    if rest.startswith(("'", '"', "`")):
+    if rest[0] in _QUOTE_CHARS:
         return True
     trimmed = rest.lstrip()
     if not trimmed:
         return True
-    if trimmed.startswith(("#", "//", "--")):
+    if trimmed.startswith(("#", "//", "--", "/*", "*/", ";", ",")):
         return True
     if _LEADING_ASSIGNMENT_RE.match(trimmed):
         return True
-    if value.endswith((";", ",")):
+    if trimmed[0] in ")]}":
         return True
-    return trimmed[0] in ")]}"
+    for opener, closer in (("(", ")"), ("[", "]")):
+        if trimmed.startswith(opener):
+            closing = trimmed.find(closer, 1)
+            if closing != -1:
+                return bool(trimmed[1:closing].strip())
+            return bool(trimmed[1:].strip())
+    return False
 
 
 def _should_mask_unquoted_value(
@@ -572,35 +882,26 @@ def _should_mask_unquoted_value(
     value: str,
     rest: str,
     *,
-    code_declaration: bool = False,
     spaced_equals: bool = False,
     is_query: bool = False,
     code_expression_hint: bool = False,
-    preserved_suffix: str = "",
 ) -> bool:
     if code_expression_hint or not value or _is_masked_token(value):
         return False
-    core = value
-    if preserved_suffix and core.endswith(preserved_suffix):
-        core = core[: -len(preserved_suffix)]
-    if not core or _is_masked_token(core):
+    if not _rest_allows_mask(rest, is_query=is_query):
         return False
-    if core.lower() in _STRING_PREFIXES and rest.startswith(("'", '"')):
-        return False
-    if not _rest_allows_mask(core, rest, is_query=is_query):
-        return False
-    normalized = core.strip(".,;:!?)]}").lower()
+    normalized = value.strip(".,;:!?)]}").lower()
     if normalized in _NON_SECRET_VALUES:
         return False
-    if core.startswith("$"):
-        return not _looks_like_env_reference(core[1:], key)
+    if value.startswith(("$", "%")):
+        return not _is_env_reference_literal(value, key)
     if _NUMERIC_RE.fullmatch(normalized):
-        return not _is_plain_token_key(key)
-    if code_declaration or (spaced_equals and preserved_suffix):
+        return True
+    if value[0] in "([{":
         return False
-    if core[0] in "([{":
+    if value.lower() in _STRING_PREFIXES and rest.lstrip()[:1] in _QUOTE_CHARS:
         return False
-    expression_head = _balanced_expression_head(core)
+    expression_head = _balanced_expression_head(value)
     if expression_head is not None:
         first = expression_head.split(".", 1)[0].lower()
         if (
@@ -612,10 +913,10 @@ def _should_mask_unquoted_value(
         ):
             return False
         return True
-    if _DOTTED_IDENTIFIER_RE.fullmatch(core):
-        return not _looks_like_attribute_chain(core, key)
-    if _IDENTIFIER_RE.fullmatch(core):
-        return not _looks_like_reference_identifier(core, key)
+    if _DOTTED_IDENTIFIER_RE.fullmatch(value):
+        return not _looks_like_attribute_chain(value, key)
+    if _IDENTIFIER_RE.fullmatch(value):
+        return not _looks_like_reference_identifier(value, key)
     return True
 
 
@@ -639,42 +940,44 @@ def _mask_credential_assignments(line: str) -> tuple[str, int]:
         prefix = line[match.start() : value_start]
         preceding = line[match.start() - 1] if match.start() > 0 else ""
         is_query = preceding in {"?", "&"}
-        depth, in_quote = _scan_prefix_context(line[: match.start()])
+        prefix_depth, in_quote = _scan_prefix_context(line[: match.start()])
         separator = match.group("sep")
         before_separator = line[match.end("key") : match.start("sep")]
         after_separator = line[match.end("sep") : value_start]
         spaced_equals = separator == "=" and bool(before_separator or after_separator)
-        code_declaration = bool(_CODE_DECLARATION_RE.search(line[: match.start("key")]))
         replacement: str | None = None
         end = value_start
-        first = line[value_start]
-        if first in {'"', "'"}:
-            quoted, quote_end = _read_quoted_value(line, value_start)
-            if quoted:
-                quote = quoted[0]
-                inner = quoted[1:-1]
-                if inner and not _is_masked_token(inner):
-                    replacement = f"{prefix}{quote}****{quote}"
-                    end = quote_end
-        elif depth == 0 or in_quote:
+        quoted = _read_quoted_value(line, value_start)
+        if quoted is not None:
+            inner = quoted.content
+            if (
+                inner
+                and not _is_masked_token(inner)
+                and not _is_env_reference_literal(inner, key)
+                and not _is_pure_template_literal(inner, quoted)
+            ):
+                replacement = (
+                    f"{prefix}{quoted.prefix}{quoted.opener}****{quoted.closer}"
+                )
+                end = quoted.end
+        else:
             value, value_end, code_hint = _read_unquoted_value(
-                line, value_start, in_quote=in_quote, is_query=is_query
+                line,
+                value_start,
+                in_quote=in_quote,
+                is_query=is_query,
+                prefix_depth=prefix_depth,
             )
             rest = line[value_end:]
-            preserved_suffix = ""
-            if (code_declaration or (spaced_equals and rest == "")) and value.endswith(";"):
-                preserved_suffix = ";"
             if value and _should_mask_unquoted_value(
                 key,
                 value,
                 rest,
-                code_declaration=code_declaration,
                 spaced_equals=spaced_equals,
                 is_query=is_query,
                 code_expression_hint=code_hint,
-                preserved_suffix=preserved_suffix,
             ):
-                replacement = f"{prefix}****{preserved_suffix}"
+                replacement = f"{prefix}****"
                 end = value_end
         if replacement is None:
             position = match.start("key") + 1
@@ -705,16 +1008,22 @@ _MASK_RULES: tuple[MaskRule, ...] = (
     MaskRule(
         "JWT",
         re.compile(
-            r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*(?![A-Za-z0-9_-])"
+            r"\beyJ[A-Za-z0-9_+/-]{4,}\.[A-Za-z0-9_+/-]{4,}\."
+            r"[A-Za-z0-9_+/-]*={0,2}(?![A-Za-z0-9_+/=-])"
         ),
         "****",
     ),
     MaskRule(
         "认证头",
         re.compile(
-            r"""(?i)\b(Authorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+)([^\s"']+)"""
+            r"""(?i)(?P<key_prefix>"""
+            r"""(?:\[\s*(?P<key_q1>["'`]?)\bAuthorization(?P=key_q1)\s*\]"""
+            r"""|(?P<key_q2>["'`]?)\bAuthorization(?P=key_q2)))"""
+            r"""(?P<sep>\s*[:=]\s*)(?P<value_quote>["'`]?)"""
+            r"""(?P<scheme>Bearer|Basic|Token)(?P<scheme_sep>\s+)"""
+            r"""(?P<token>[^\s"'`,;}\]\)&]+)(?P=value_quote)"""
         ),
-        r"\1****",
+        r"\g<key_prefix>\g<sep>\g<value_quote>\g<scheme>\g<scheme_sep>****\g<value_quote>",
     ),
     MaskRule(
         "URL凭据",
