@@ -23,6 +23,8 @@ from pathlib import Path
 from dataclasses import dataclass
 from enum import Enum
 
+from .layout import SEGMENT_PAGES, SPLIT_THRESHOLD_PAGES
+
 
 class Severity(str, Enum):
     FAIL = "fail"
@@ -246,10 +248,14 @@ def verify_official(
 
     if submits_everything:
         pages_desc = f"全部 {rendered_pages} 页（不足 60 页）"
-        ok = rendered_pages < 60
+        ok = rendered_pages < SPLIT_THRESHOLD_PAGES
     else:
-        pages_desc = f"前 {front_pages} 页 + 后 {back_pages} 页"
-        ok = front_pages >= 28 and back_pages >= 28
+        pages_desc = f"前 {front_pages} 页 + 后 {back_pages} 页（共 {rendered_pages} 页）"
+        ok = (
+            front_pages == SEGMENT_PAGES
+            and back_pages == SEGMENT_PAGES
+            and rendered_pages == SPLIT_THRESHOLD_PAGES
+        )
     add("front_back_30", ok, pages_desc)
 
     add(

@@ -216,6 +216,7 @@ def promote_entry_point(files: Sequence[CleanedFile]) -> list[CleanedFile]:
 @dataclass(slots=True)
 class CleanResult:
     files: list[CleanedFile] = field(default_factory=list)
+    empty_sources: list[str] = field(default_factory=list)
     skipped_partial: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     mask_report: MaskReport = field(default_factory=MaskReport)
@@ -269,6 +270,7 @@ def clean_sources(
             drop_pure_cjk=drop_cjk,
         )
         if not lines:
+            result.empty_sources.append(source.rel_path)
             result.warnings.append(
                 f"{source.rel_path}: nothing remains after cleaning (all comments or blank)"
             )
@@ -413,6 +415,7 @@ def run_code_pipeline(
     lines_per_page: int = LINES_PER_PAGE,
     include: Sequence[str] | None = None,
     exclude: Sequence[str] | None = None,
+    exclude_dirs: Sequence[Path] = (),
     render: bool = True,
     drop_cjk: bool = False,
     applicant: str = "",
@@ -425,7 +428,7 @@ def run_code_pipeline(
     """
     assert_layout_invariants(layout, lines_per_page)
 
-    discovery = discover(project_root)
+    discovery = discover(project_root, exclude_dirs=exclude_dirs)
     sources = _apply_filters(discovery.sources, include, exclude)
     if not sources:
         raise PipelineError(
@@ -444,7 +447,7 @@ def run_code_pipeline(
     if not cleaned.files:
         raise PipelineError("every discovered file was empty after cleaning")
 
-    unselected = count_unselected(discovery.sources, cleaned.files)
+    unselected = count_unselected(discovery.sources, cleaned.files, cleaned.empty_sources)
 
     # Draw the material from the least Chinese-heavy files first. Deleting
     # Chinese lines would falsify the source, so the ordering is what keeps the
@@ -501,16 +504,24 @@ def run_code_pipeline(
     )
 
 
-def count_unselected(sources: Sequence[SourceFile], cleaned: Sequence[CleanedFile]) -> int:
+def count_unselected(
+    sources: Sequence[SourceFile],
+    cleaned: Sequence[CleanedFile],
+    empty_sources: Sequence[str] = (),
+) -> int:
     """Files that were discovered but did not contribute material.
 
-    Filters and comment removal both drop files, and both matter: if a file
-    was excluded or turned out to be all comments, the project may really be
-    long enough for a 30+30 submission. Counting only one of those sources
-    would let a short document be submitted as if nothing were missing.
+    Only files excluded by filters count as candidates that were not selected.
+    A file that becomes empty after comment removal has no material lines, so
+    it cannot make a short project long enough for a 30+30 submission.
     """
     included = {f.rel_path for f in cleaned}
-    return sum(1 for source in sources if source.rel_path not in included)
+    empty = set(empty_sources)
+    return sum(
+        1
+        for source in sources
+        if source.rel_path not in included and source.rel_path not in empty
+    )
 
 
 def _apply_filters(

@@ -544,6 +544,22 @@ def check_masking(masked_rows: int, summary: str) -> list[Check]:
     ]
 
 
+def check_selection_warnings(warnings: Sequence[str]) -> list[Check]:
+    """Surface selection notes that would otherwise stay only in the manifest."""
+    if not warnings:
+        return [Check("W-30", Level.PASS, "选材满足前 30 页 + 后 30 页约束")]
+    return [
+        Check(
+            "W-30",
+            Level.WARN,
+            f"选材有 {len(warnings)} 项提示",
+            "；".join(warnings),
+            "《计算机软件著作权登记办法》第十条：前、后各连续 30 页",
+            "核对渲染后的实际页数；必要时调整源文件切分点",
+        )
+    ]
+
+
 def check_output_files(paths: Sequence[Path]) -> list[Check]:
     """Every promised artifact must exist and be non-empty."""
     missing = [p for p in paths if not p.is_file()]

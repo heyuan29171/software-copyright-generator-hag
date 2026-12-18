@@ -354,12 +354,11 @@ def select_material(
 
     overshoot_used = False
 
-    # A segment may fall a little short rather than fail outright. The statute
-    # says "thirty continuous pages"; a segment of 28 or 29 pages still carries
-    # far more than the minimum a reviewer needs, and refusing to produce any
-    # material because the cuts do not align is the worse outcome. The filename
-    # and the report state the true counts.
-    floor_lines = (SEGMENT_PAGES - 2) * lines_per_page
+    # Each segment must fill thirty pages. A segment may stop part-way into
+    # its last page when safe cuts cannot land on 1500 exactly, but it must
+    # reach page thirty and may never exceed it. Twenty-eight or twenty-nine
+    # pages does not satisfy the statute.
+    floor_lines = (SEGMENT_PAGES - 1) * lines_per_page + 1
 
     def _short(need: int, pieces: list[_Piece] | None) -> bool:
         if pieces is None:
@@ -399,16 +398,27 @@ def select_material(
     front = _merge(front_pieces)
     back = _merge(back_pieces)
 
+    rendered_pages = _pages_for(front.line_count + back.line_count, lines_per_page)
+    if rendered_pages != SPLIT_THRESHOLD_PAGES:
+        raise SelectionError(
+            f"前段 {front.line_count} 行（{_pages_for(front.line_count, lines_per_page)} 页）、"
+            f"后段 {back.line_count} 行（{_pages_for(back.line_count, lines_per_page)} 页），"
+            f"拼接后只有 {rendered_pages} 页；"
+            "《计算机软件著作权登记办法》第十条要求前、后各连续 30 页，共 60 页。"
+            "请增加可切分的源文件或调整切分点。"
+        )
+
     warnings: list[str] = []
     if overshoot_used:
         warnings.append(
-            f"某些源文件没有可用的切分点，为使材料达到 60 页，"
-            f"前段取 {front.line_count} 行、后段取 {back.line_count} 行，"
-            "可能略多于每段 30 页。请核对渲染后的实际页数。"
+            f"某些源文件没有可用的切分点，前段取 {front.line_count} 行、"
+            f"后段取 {back.line_count} 行；已限制每段不超过 30 页，"
+            "请核对渲染后的实际页数。"
         )
     if front.line_count % lines_per_page or back.line_count % lines_per_page:
         warnings.append(
-            "某一段的行数不能被每页行数整除，拼接后可能合并页面。"
+            f"前段 {front.line_count} 行、后段 {back.line_count} 行，"
+            f"未按每页 {lines_per_page} 行整页对齐；拼接后共 {rendered_pages} 页。"
         )
 
     return Selection(

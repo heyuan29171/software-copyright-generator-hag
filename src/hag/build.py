@@ -33,6 +33,7 @@ from .audit import (
     check_output_files,
     check_page_geometry,
     check_placement_guards,
+    check_selection_warnings,
     check_version_consistency,
 )
 from .application import REQUIRED_FIELDS
@@ -102,6 +103,7 @@ def build_materials(
         raise PipelineError(f"project root is not a directory: {root}")
 
     out = Path(output_dir) if output_dir else root / DEFAULT_OUTPUT_DIRNAME
+    out_resolved = out.resolve()
     if out.exists() and not out.is_dir():
         raise PipelineError(
             f"output path exists and is not a directory: {out}"
@@ -123,6 +125,11 @@ def build_materials(
             header,
             include=include,
             exclude=exclude,
+            exclude_dirs=(
+                [out_resolved]
+                if out_resolved != root and out_resolved.is_relative_to(root)
+                else ()
+            ),
             render=render,
             drop_cjk=drop_cjk,
             applicant=fields.owner if fields is not None else "",
@@ -238,6 +245,7 @@ def build_materials(
             result.cleaned.mask_report.summary(),
         )
     )
+    report.extend(check_selection_warnings(result.selection.warnings))
     # Compare what was drawn into the document against what the form will
     # carry. Both currently derive from the same argument, so this only fires
     # if a future change lets them drift apart — which is exactly the class of

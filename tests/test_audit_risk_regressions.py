@@ -1,0 +1,198 @@
+"""Regressions for the high and medium risks found in the 2026-12-18 audit."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from hag.audit import Level
+from hag.build import build_materials
+from hag.discovery import SkipReason, discover
+from hag.masking import looks_like_secret_assignment, mask_line
+from hag.official import verify_official
+from hag.pipeline import run_code_pipeline
+from hag.render_pdf import HeaderSpec
+from hag.selection import FileSpan, SelectionError, select_material
+from hag.server import check_fields, generate_materials
+
+
+def write(root: Path, rel: str, content: str) -> Path:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+class TestEnvAndUnquotedSecrets:
+    @pytest.mark.parametrize("name", [".env", ".env.local", ".env.production", "prod.env"])
+    def test_env_files_are_not_source(self, tmp_path: Path, name: str) -> None:
+        write(tmp_path, name, "DB_PASSWORD=supersecret\n")
+        write(tmp_path, "main.py", "x = 1\n")
+        result = discover(tmp_path)
+        assert [s.rel_path for s in result.sources] == ["main.py"]
+        skipped = next(s for s in result.skipped if s.path.name == name)
+        assert skipped.reason is SkipReason.SECRET
+
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            ("DB_PASSWORD=supersecret", "DB_PASSWORD=****"),
+            ("api_key = abcdef123456", "api_key = ****"),
+            ("SECRET_KEY=abcdef", "SECRET_KEY=****"),
+            ("password: hunter2hunter2", "password: ****"),
+            ("export DB_PASSWORD=supersecret", "export DB_PASSWORD=****"),
+        ],
+    )
+    def test_unquoted_credentials_are_masked(self, line: str, expected: str) -> None:
+        text, fired = mask_line(line)
+        assert text == expected
+        assert fired
+        assert looks_like_secret_assignment(line)
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            'password = os.getenv("PASSWORD")',
+            "token = tokenizer.tokenize(text)",
+            "password = config.password",
+        ],
+    )
+    def test_code_expressions_are_not_masked_as_literals(self, line: str) -> None:
+        text, fired = mask_line(line)
+        assert text == line
+        assert fired == []
+
+    def test_env_file_never_enters_material_and_secret_is_masked(
+        self, tmp_path: Path
+    ) -> None:
+        project = tmp_path / "proj"
+        write(project, "main.ts", "const x = 1;\n")
+        write(project, "src/config.ts", "DB_PASSWORD=supersecret\nconst port = 8080;\n")
+        write(project, ".env", "DB_PASSWORD=supersecret\n")
+        result = run_code_pipeline(
+            project, tmp_path / "out.pdf", HeaderSpec("S", "V1.0"), render=False
+        )
+        paths = [f.rel_path for f in result.cleaned.files]
+        assert ".env" not in paths
+        config = next(f for f in result.cleaned.files if f.rel_path == "src/config.ts")
+        assert "supersecret" not in "\n".join(config.lines)
+        assert "DB_PASSWORD=****" in "\n".join(config.lines)
+        assert result.cleaned.mask_report.fired
+
+
+def spans(*counts: int) -> list[FileSpan]:
+    return [
+        FileSpan(f"f{i}.py", count, safe_cuts=tuple(range(1, count)))
+        for i, count in enumerate(counts)
+    ]
+
+
+class TestThirtyPlusThirtyPages:
+    def test_twenty_nine_page_side_cannot_pass_as_sixty(self) -> None:
+        with pytest.raises(SelectionError):
+            select_material(spans(1498, 1450, 1450))
+
+    def test_accepted_split_is_always_sixty_pages(self) -> None:
+        files = [
+            FileSpan(f"f{i}.py", 2000, safe_cuts=tuple(range(7, 2000, 7)))
+            for i in range(5)
+        ]
+        selection = select_material(files)
+        assert selection.rendered_pages == 60
+        assert selection.front_pages == 30
+        assert selection.back_pages == 30
+        assert selection.warnings
+
+    def test_official_check_rejects_fifty_nine_pages(self) -> None:
+        findings = verify_official(
+            page_width_cm=21.0,
+            page_height_cm=29.7,
+            orientation="portrait",
+            lines_per_page=50,
+            manual_min_lines=30,
+            header_text="学生信息系统 V1.0",
+            software_name="学生信息系统",
+            version="V1.0",
+            applied_version="V1.0",
+            rendered_pages=59,
+            front_pages=30,
+            back_pages=29,
+            submits_everything=False,
+            page_number_position="top-right",
+            output_format="pdf",
+            short_name="",
+            published=False,
+            first_publication_date="",
+            first_publication_place="",
+            owner_category="法人",
+        )
+        failed = {finding.key for finding in findings if not finding.ok}
+        assert "front_back_30" in failed
+
+    def test_selection_warnings_reach_the_report(self, tmp_path: Path) -> None:
+        project = tmp_path / "proj"
+        for i in range(5):
+            lines = []
+            for n in range(2000):
+                if n == 0 or n % 7 == 0:
+                    lines.append(f"const v{i}_{n} = {n};")
+                else:
+                    lines.append(f"    const v{i}_{n} = {n};")
+            write(project, f"f{i}.js", "\n".join(lines) + "\n")
+        built = build_materials(
+            project, "测试系统", "V1.0", output_dir=tmp_path / "out", render=False
+        )
+        assert built.pipeline is not None
+        assert built.pipeline.selection.rendered_pages == 60
+        assert built.pipeline.selection.warnings
+        checks = [c for c in built.report.checks if c.check_id == "W-30"]
+        assert checks
+        assert checks[0].level is Level.WARN
+        assert built.pipeline.selection.warnings[0] in checks[0].detail
+
+
+class TestMediumRisks:
+    def test_all_comment_file_does_not_block_small_project(self, tmp_path: Path) -> None:
+        project = tmp_path / "proj"
+        write(
+            project,
+            "main.py",
+            "\n".join(f"x{i} = {i}" for i in range(100)) + "\n",
+        )
+        write(project, "notes.py", "# only comments\n")
+        result = run_code_pipeline(
+            project, tmp_path / "out.pdf", HeaderSpec("S", "V1.0"), render=False
+        )
+        assert result.selection.mode.value == "all"
+        assert result.selection.rendered_pages == 2
+        assert [f.rel_path for f in result.cleaned.files] == ["main.py"]
+
+    def test_custom_output_dir_is_not_reingested(self, tmp_path: Path) -> None:
+        project = tmp_path / "proj"
+        for i in range(10):
+            write(
+                project,
+                f"src/module{i}.ts",
+                "\n".join(f"const value{i}_{n} = {n};" for n in range(300)) + "\n",
+            )
+        out = project / "custom_out"
+        build_materials(project, "测试系统", "V1.0", output_dir=out, render=False)
+        second = build_materials(project, "测试系统", "V1.0", output_dir=out, render=False)
+        assert second.pipeline is not None
+        paths = [s.rel_path for s in second.pipeline.discovery.sources]
+        assert not any(path.startswith("custom_out/") for path in paths)
+        assert len(paths) == 10
+
+    def test_invalid_enum_returns_error_instead_of_raising(self) -> None:
+        checked = check_fields({"category": "不存在的分类"})
+        assert checked["ok"] is False
+        assert "category" in checked["error"]
+        generated = generate_materials(
+            ".",
+            "测试系统",
+            "V1.0",
+            fields={"category": "不存在的分类"},
+        )
+        assert generated["ok"] is False
+        assert "category" in generated["error"]

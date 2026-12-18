@@ -146,7 +146,14 @@ class SkipReason(str, Enum):
     EMPTY = "empty"
     LOCK_FILE = "lock_file"
     GENERATED = "generated"
+    SECRET = "secret"
     UNREADABLE = "unreadable"
+
+
+def _is_env_file(name: str) -> bool:
+    """Environment files hold deployment credentials, not program source."""
+    lowered = name.lower()
+    return lowered == ".env" or lowered.startswith(".env.") or lowered.endswith(".env")
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,28 +219,44 @@ def _is_binary(data: bytes) -> bool:
     return b"\x00" in data[:_BINARY_SNIFF_BYTES]
 
 
-def iter_files(root: Path) -> Iterator[Path]:
+def iter_files(root: Path, *, excluded_dirs: frozenset[Path] = frozenset()) -> Iterator[Path]:
     """Walk `root`, pruning dependency and build directories."""
     for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
         if entry.is_dir():
             if entry.name in SKIP_DIRS:
                 continue
-            yield from iter_files(entry)
+            if excluded_dirs:
+                try:
+                    if entry.resolve() in excluded_dirs:
+                        continue
+                except OSError:
+                    pass
+            yield from iter_files(entry, excluded_dirs=excluded_dirs)
         elif entry.is_file():
             yield entry
 
 
-def discover(root: Path, *, max_bytes: int = _MAX_FILE_BYTES) -> DiscoveryResult:
+def discover(
+    root: Path,
+    *,
+    max_bytes: int = _MAX_FILE_BYTES,
+    exclude_dirs: Iterable[Path] = (),
+) -> DiscoveryResult:
     """Scan `root` and return decodable source files plus skip reasons."""
     root = root.resolve()
     if not root.is_dir():
         raise NotADirectoryError(root)
 
+    excluded_dirs = frozenset(Path(path).resolve() for path in exclude_dirs)
     result = DiscoveryResult()
 
-    for path in iter_files(root):
+    for path in iter_files(root, excluded_dirs=excluded_dirs):
         name = path.name
         rel = path.relative_to(root).as_posix()
+
+        if _is_env_file(name):
+            result.skipped.append(SkippedFile(path, SkipReason.SECRET, "environment file"))
+            continue
 
         if name in SKIP_FILES:
             result.skipped.append(SkippedFile(path, SkipReason.LOCK_FILE))

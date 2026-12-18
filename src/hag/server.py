@@ -81,6 +81,14 @@ TOOL_DESCRIPTIONS = {
 }
 
 
+def _enum_value(enum_type: Any, value: Any, field_name: str) -> Any:
+    try:
+        return enum_type(value)
+    except ValueError as exc:
+        allowed = "、".join(str(item.value) for item in enum_type)
+        raise ValueError(f"{field_name} 取值「{value}」无效，可选值：{allowed}") from exc
+
+
 def _fields_from_payload(payload: dict[str, Any]) -> ApplicationFields:
     """Build ApplicationFields from loosely-typed tool input."""
     fields = ApplicationFields()
@@ -124,15 +132,21 @@ def _fields_from_payload(payload: dict[str, Any]) -> ApplicationFields:
         )
 
     if payload.get("category"):
-        fields.category = SoftwareCategory(payload["category"])
+        fields.category = _enum_value(SoftwareCategory, payload["category"], "category")
     if payload.get("development_mode"):
-        fields.development_mode = DevelopmentMode(payload["development_mode"])
+        fields.development_mode = _enum_value(
+            DevelopmentMode, payload["development_mode"], "development_mode"
+        )
     if payload.get("work_type"):
-        fields.work_type = WorkType(payload["work_type"])
+        fields.work_type = _enum_value(WorkType, payload["work_type"], "work_type")
     if payload.get("publication_status"):
-        fields.publication_status = PublicationStatus(payload["publication_status"])
+        fields.publication_status = _enum_value(
+            PublicationStatus, payload["publication_status"], "publication_status"
+        )
     if payload.get("rights_scope"):
-        fields.rights_scope = RightsScope(payload["rights_scope"])
+        fields.rights_scope = _enum_value(
+            RightsScope, payload["rights_scope"], "rights_scope"
+        )
 
     return fields
 
@@ -240,7 +254,10 @@ def generate_materials(
     if not version.strip():
         return {"ok": False, "error": "version is required"}
 
-    parsed = _fields_from_payload(fields or {})
+    try:
+        parsed = _fields_from_payload(fields or {})
+    except ValueError as exc:
+        return {"ok": False, "error": f"字段取值无效：{exc}"}
     try:
         built = build_materials(
             Path(project_root),
@@ -292,7 +309,15 @@ def generate_materials(
 
 def check_fields(fields: dict[str, Any]) -> dict[str, Any]:
     """Validate form values without generating anything."""
-    parsed = _fields_from_payload(fields)
+    try:
+        parsed = _fields_from_payload(fields)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "error": f"字段取值无效：{exc}",
+            "issue_count": 0,
+            "issues": [],
+        }
     issues = validate(parsed)
     return {
         "ok": not issues,

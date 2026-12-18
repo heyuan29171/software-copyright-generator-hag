@@ -11,7 +11,7 @@ gap in the program; replacing the whole value with stars would misrepresent the
 literal's type.
 
 What is masked:
-  * values assigned to keys that name a credential
+  * values assigned to keys that name a credential, quoted or not
   * well-known token prefixes (sk-, ghp_, AKIA, ...)
   * private IP addresses
   * mainland mobile numbers
@@ -50,6 +50,29 @@ _MASK_RULES: tuple[MaskRule, ...] = (
             re.IGNORECASE,
         ),
         r"\1****\3",
+    ),
+    MaskRule(
+        "凭据赋值",
+        re.compile(
+            r"""(\b(?:export\s+)?(?:[A-Z][A-Z0-9_]*_)?(?:API_KEY|SECRET_KEY|"""
+            r"""ACCESS_KEY|PRIVATE_KEY|ENCRYPTION_KEY|SIGNING_KEY|MASTER_KEY|"""
+            r"""APP_SECRET|CLIENT_SECRET|SECRET|TOKEN|PASSWD|PASSWORD|"""
+            r"""ACCESS_TOKEN|AUTH_TOKEN|REFRESH_TOKEN|BEARER_TOKEN)\s*[:=]\s*)"""
+            r"""(?!\*{4})([^\s"'`#;,]+)""",
+        ),
+        r"\1****",
+    ),
+    MaskRule(
+        "凭据赋值",
+        re.compile(
+            r"""((?:api[_-]?key|secret[_-]?key|access[_-]?key|private[_-]?key|"""
+            r"""encryption[_-]?key|signing[_-]?key|master[_-]?key|app[_-]?secret|"""
+            r"""client[_-]?secret|secret|token|passwd|password|access[_-]?token|"""
+            r"""auth[_-]?token|refresh[_-]?token|bearer[_-]?token)\s*[:=]\s*)"""
+            r"""(?!\*{4})([^\s"'`#;,()\[\]{}.:$]{4,})(?![.\w(])""",
+            re.IGNORECASE,
+        ),
+        r"\1****",
     ),
     MaskRule(
         "平台密钥",
