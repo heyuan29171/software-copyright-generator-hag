@@ -293,6 +293,79 @@ class TestEnvAndUnquotedSecrets:
         assert checks[0].name == f"已脱敏 {len(positives)} 行敏感内容"
         assert checks[0].detail == report.summary()
 
+    def test_escaped_quotes_and_method_headers_mask_in_w29(
+        self, tmp_path: Path
+    ) -> None:
+        project = tmp_path / "proj"
+        positives = [
+            r'password = \"\"\"abc123\"\"\"',
+            r'password = f\"def456\"',
+            r'password = rf\"ghi789\"',
+            r'env_line = "DB_PASSWORD=\"\"\"env123\"\"\""',
+            r'env_line = "DB_PASSWORD=f\"env456\""',
+            'headers.set("Authorization", "Bearer abc123")',
+            "headers.add('Authorization', 'Bearer def456')",
+            'req.setHeader("Authorization", "Basic dXNlcjpwYXNz")',
+        ]
+        expected = [
+            r'password = \"\"\"****\"\"\"',
+            r'password = f\"****\"',
+            r'password = rf\"****\"',
+            r'env_line = "DB_PASSWORD=\"\"\"****\"\"\""',
+            r'env_line = "DB_PASSWORD=f\"****\""',
+            'headers.set("Authorization", "Bearer ****")',
+            "headers.add('Authorization', 'Bearer ****')",
+            'req.setHeader("Authorization", "Basic ****")',
+        ]
+        write(project, "main.py", "\n".join(positives) + "\n")
+        built = build_materials(
+            project, "测试系统", "V1.0", output_dir=tmp_path / "out", render=False
+        )
+        assert built.pipeline is not None
+        source = next(
+            f for f in built.pipeline.cleaned.files if f.rel_path == "main.py"
+        )
+        assert list(source.lines) == expected
+        joined = "\n".join(source.lines)
+        for secret in ("abc123", "def456", "ghi789", "env123", "env456", "dXNlcjpwYXNz"):
+            assert secret not in joined
+        report = built.pipeline.cleaned.mask_report
+        assert report.total_replacements == len(positives)
+        assert report.rules == {"凭据赋值": 5, "认证头": 3}
+        checks = [c for c in built.report.checks if c.check_id == "W-29"]
+        assert len(checks) == 1
+        assert checks[0].level is Level.WARN
+        assert checks[0].name == f"已脱敏 {len(positives)} 行敏感内容"
+        assert checks[0].detail == report.summary()
+
+    def test_two_segment_attribute_chains_do_not_trigger_w29(
+        self, tmp_path: Path
+    ) -> None:
+        project = tmp_path / "proj"
+        lines = [
+            "password = foo.bar",
+            "token = remote.value",
+            "secret = foo.bar",
+            "TOKEN = remote.value",
+        ]
+        write(project, "main.py", "\n".join(lines) + "\n")
+        built = build_materials(
+            project, "测试系统", "V1.0", output_dir=tmp_path / "out", render=False
+        )
+        assert built.pipeline is not None
+        source = next(
+            f for f in built.pipeline.cleaned.files if f.rel_path == "main.py"
+        )
+        assert list(source.lines) == lines
+        report = built.pipeline.cleaned.mask_report
+        assert not report.fired
+        assert report.total_replacements == 0
+        assert report.rules == {}
+        checks = [c for c in built.report.checks if c.check_id == "W-29"]
+        assert len(checks) == 1
+        assert checks[0].level is Level.PASS
+        assert checks[0].name == "未发现需要脱敏的内容"
+
 
 def spans(*counts: int) -> list[FileSpan]:
     return [
@@ -549,6 +622,26 @@ class TestQuotedCredentialVariants:
     @pytest.mark.parametrize(
         "line, expected",
         [
+            (r'password = \"\"\"abc123\"\"\"', r'password = \"\"\"****\"\"\"'),
+            (r"password = \'\'\'abc123\'\'\'", r"password = \'\'\'****\'\'\'"),
+            (
+                r'env_line = "DB_PASSWORD=\"\"\"abc123\"\"\""',
+                r'env_line = "DB_PASSWORD=\"\"\"****\"\"\""',
+            ),
+        ],
+    )
+    def test_escaped_triple_quoted_literals_are_masked(
+        self, line: str, expected: str
+    ) -> None:
+        text, fired = mask_line(line)
+        assert text == expected
+        assert "abc123" not in text
+        assert "凭据赋值" in fired
+        assert looks_like_secret_assignment(line)
+
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
             ('password = f"abc123"', 'password = f"****"'),
             ('password = r"abc123"', 'password = r"****"'),
             ('password = b"abc123"', 'password = b"****"'),
@@ -562,6 +655,16 @@ class TestQuotedCredentialVariants:
         assert "凭据赋值" in fired
         assert looks_like_secret_assignment(line)
 
+    @pytest.mark.parametrize("prefix", ["f", "r", "b", "u", "rf", "rb", "br", "fr"])
+    def test_prefixed_escaped_literals_are_masked(self, prefix: str) -> None:
+        line = f'password = {prefix}\\"def456\\"'
+        expected = f'password = {prefix}\\"****\\"'
+        text, fired = mask_line(line)
+        assert text == expected
+        assert "def456" not in text
+        assert "凭据赋值" in fired
+        assert looks_like_secret_assignment(line)
+
     @pytest.mark.parametrize(
         "line, expected",
         [
@@ -569,6 +672,14 @@ class TestQuotedCredentialVariants:
             (
                 r'env_line = "DB_PASSWORD=\"abc123\""',
                 r'env_line = "DB_PASSWORD=\"****\""',
+            ),
+            (
+                r'env_line = "DB_PASSWORD=f\"def456\""',
+                r'env_line = "DB_PASSWORD=f\"****\""',
+            ),
+            (
+                r'env_line = "DB_PASSWORD=rf\"def456\""',
+                r'env_line = "DB_PASSWORD=rf\"****\""',
             ),
         ],
     )
@@ -578,6 +689,7 @@ class TestQuotedCredentialVariants:
         text, fired = mask_line(line)
         assert text == expected
         assert "abc123" not in text
+        assert "def456" not in text
         assert "凭据赋值" in fired
         assert looks_like_secret_assignment(line)
 
@@ -595,6 +707,26 @@ class TestQuotedCredentialVariants:
         assert report.total_replacements == 4
         assert report.rules == {"凭据赋值": 4}
         assert report.summary() == "已脱敏 4 行：凭据赋值 4 处"
+
+    def test_escaped_quoted_variants_enter_mask_report(self) -> None:
+        lines = [
+            r'password = \"\"\"abc123\"\"\"',
+            r'password = f\"def456\"',
+            r'password = rf\"ghi789\"',
+            r'env_line = "DB_PASSWORD=\"\"\"abc123\"\"\""',
+            r'env_line = "DB_PASSWORD=f\"def456\""',
+        ]
+        outcomes, report = _mask_with_report(lines)
+        assert all(
+            secret not in masked
+            for masked, _ in outcomes
+            for secret in ("abc123", "def456", "ghi789")
+        )
+        assert all("凭据赋值" in fired for _, fired in outcomes)
+        assert report.fired
+        assert report.total_replacements == 5
+        assert report.rules == {"凭据赋值": 5}
+        assert report.summary() == "已脱敏 5 行：凭据赋值 5 处"
 
 
 class TestExistingBoundariesRemainIntact:
@@ -720,6 +852,45 @@ class TestQuotedAuthorizationHeaders:
             "Authorization: 'Bearer abc123'",
             'Authorization: "Bearer abc123"',
             'headers = {"Authorization": "Bearer abc123"}',
+        ]
+        outcomes, report = _mask_with_report(lines)
+        assert all("认证头" in fired for _, fired in outcomes)
+        assert report.fired
+        assert report.total_replacements == 3
+        assert report.rules == {"认证头": 3}
+
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            (
+                'headers.set("Authorization", "Bearer abc123")',
+                'headers.set("Authorization", "Bearer ****")',
+            ),
+            (
+                "headers.add('Authorization', 'Bearer def456')",
+                "headers.add('Authorization', 'Bearer ****')",
+            ),
+            (
+                'req.setHeader("Authorization", "Basic dXNlcjpwYXNz")',
+                'req.setHeader("Authorization", "Basic ****")',
+            ),
+        ],
+    )
+    def test_authorization_method_arguments_mask_only_token(
+        self, line: str, expected: str
+    ) -> None:
+        text, fired = mask_line(line)
+        assert text == expected
+        assert "abc123" not in text
+        assert "def456" not in text
+        assert "dXNlcjpwYXNz" not in text
+        assert "认证头" in fired
+
+    def test_authorization_method_arguments_enter_mask_report(self) -> None:
+        lines = [
+            'headers.set("Authorization", "Bearer abc123")',
+            "headers.add('Authorization', 'Bearer def456')",
+            'req.setHeader("Authorization", "Basic dXNlcjpwYXNz")',
         ]
         outcomes, report = _mask_with_report(lines)
         assert all("认证头" in fired for _, fired in outcomes)
@@ -869,6 +1040,10 @@ class TestAttributeChainsArePreserved:
             "password = auth.password",
             "password = config.password",
             "password = user.profile.password",
+            "password = foo.bar",
+            "token = remote.value",
+            "secret = foo.bar",
+            "TOKEN = remote.value",
         ],
     )
     def test_attribute_chains_stay_unchanged(self, line: str) -> None:
@@ -883,6 +1058,9 @@ class TestAttributeChainsArePreserved:
             "password = foo.bar.baz",
             "password = credentials.pass",
             "token = oauth.access",
+            "password = foo.bar",
+            "token = remote.value",
+            "secret = foo.bar",
         ]
         outcomes, report = _mask_with_report(lines)
         assert outcomes == [(line, []) for line in lines]

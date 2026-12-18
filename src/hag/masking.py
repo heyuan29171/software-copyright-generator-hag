@@ -429,7 +429,9 @@ def _looks_like_reference_identifier(identifier: str, key: str) -> bool:
 _ATTRIBUTE_SECRET_MARKERS = _PASSWORD_WORDS | {"secret", "token", "key"}
 
 
-def _looks_like_attribute_chain(value: str, key: str) -> bool:
+def _looks_like_attribute_chain(
+    value: str, key: str, *, spaced_equals: bool = False
+) -> bool:
     if not _DOTTED_IDENTIFIER_RE.fullmatch(value):
         return False
     if value.startswith("eyJ"):
@@ -447,6 +449,8 @@ def _looks_like_attribute_chain(value: str, key: str) -> bool:
         return not any(
             segment in _ATTRIBUTE_SECRET_MARKERS for segment in lowered[1:-1]
         )
+    if len(segments) == 2:
+        return not (key.isupper() and not spaced_equals)
     return False
 
 
@@ -536,54 +540,60 @@ class _QuotedLiteral:
     is_backtick: bool = False
 
 
-def _read_quoted_value(line: str, start: int) -> _QuotedLiteral | None:
-    if start >= len(line):
+def _quote_opener_at(line: str, index: int) -> tuple[str, str, bool] | None:
+    if index >= len(line):
         return None
-    if (
-        line[start] == "\\"
-        and start + 1 < len(line)
-        and line[start + 1] in _QUOTE_CHARS
-    ):
-        delimiter = line[start : start + 2]
-        close = line.find(delimiter, start + 2)
-        if close != -1:
-            return _QuotedLiteral(
-                "",
-                delimiter,
-                delimiter,
-                line[start + 2 : close],
-                close + 2,
-                is_backtick=line[start + 1] == "`",
-            )
-        return _QuotedLiteral(
-            "",
-            delimiter,
-            "",
-            line[start + 2 :],
-            len(line),
-            is_backtick=line[start + 1] == "`",
-        )
+    if line[index] == "\\":
+        if index + 1 >= len(line) or line[index + 1] not in _QUOTE_CHARS:
+            return None
+        quote = line[index + 1]
+        escaped = "\\" + quote
+        delimiter = escaped * 3 if line.startswith(escaped * 3, index) else escaped
+        return delimiter, quote, True
+    if line[index] in _QUOTE_CHARS:
+        quote = line[index]
+        delimiter = quote * 3 if line.startswith(quote * 3, index) else quote
+        return delimiter, quote, False
+    return None
+
+
+def _read_quoted_value(line: str, start: int) -> _QuotedLiteral | None:
     prefix = ""
     quote_pos = start
-    if (
-        start + 2 < len(line)
-        and line[start : start + 2].lower() in _STRING_PREFIXES
-        and line[start + 2] in _QUOTE_CHARS
-    ):
-        prefix = line[start : start + 2]
-        quote_pos = start + 2
-    elif (
-        start + 1 < len(line)
-        and line[start].lower() in _STRING_PREFIXES
-        and line[start + 1] in _QUOTE_CHARS
-    ):
-        prefix = line[start]
-        quote_pos = start + 1
-    if quote_pos >= len(line) or line[quote_pos] not in _QUOTE_CHARS:
+    for prefix_len in (2, 1):
+        if line[start : start + prefix_len].lower() not in _STRING_PREFIXES:
+            continue
+        candidate_pos = start + prefix_len
+        if _quote_opener_at(line, candidate_pos) is not None:
+            prefix = line[start:candidate_pos]
+            quote_pos = candidate_pos
+            break
+    opener = _quote_opener_at(line, quote_pos)
+    if opener is None:
         return None
-    quote = line[quote_pos]
-    delimiter = quote * 3 if line.startswith(quote * 3, quote_pos) else quote
+    delimiter, quote, escaped = opener
     content_start = quote_pos + len(delimiter)
+    if escaped:
+        close = line.find(delimiter, content_start)
+        if close != -1:
+            return _QuotedLiteral(
+                prefix,
+                delimiter,
+                delimiter,
+                line[content_start:close],
+                close + len(delimiter),
+                is_fstring="f" in prefix.lower(),
+                is_backtick=quote == "`",
+            )
+        return _QuotedLiteral(
+            prefix,
+            delimiter,
+            "",
+            line[content_start:],
+            len(line),
+            is_fstring="f" in prefix.lower(),
+            is_backtick=quote == "`",
+        )
     index = content_start
     while index < len(line):
         char = line[index]
@@ -914,7 +924,11 @@ def _should_mask_unquoted_value(
             return False
         return True
     if _DOTTED_IDENTIFIER_RE.fullmatch(value):
-        return not _looks_like_attribute_chain(value, key)
+        if is_query:
+            return True
+        return not _looks_like_attribute_chain(
+            value, key, spaced_equals=spaced_equals
+        )
     if _IDENTIFIER_RE.fullmatch(value):
         return not _looks_like_reference_identifier(value, key)
     return True
@@ -1019,7 +1033,7 @@ _MASK_RULES: tuple[MaskRule, ...] = (
             r"""(?i)(?P<key_prefix>"""
             r"""(?:\[\s*(?P<key_q1>["'`]?)\bAuthorization(?P=key_q1)\s*\]"""
             r"""|(?P<key_q2>["'`]?)\bAuthorization(?P=key_q2)))"""
-            r"""(?P<sep>\s*[:=]\s*)(?P<value_quote>["'`]?)"""
+            r"""(?P<sep>\s*(?:[:=]|,)\s*)(?P<value_quote>["'`]?)"""
             r"""(?P<scheme>Bearer|Basic|Token)(?P<scheme_sep>\s+)"""
             r"""(?P<token>[^\s"'`,;}\]\)&]+)(?P=value_quote)"""
         ),
