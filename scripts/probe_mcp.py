@@ -14,6 +14,8 @@ Exit code is 0 only when every step passed.
 """
 
 import hashlib
+import tempfile
+import zipfile
 import json
 import queue
 import subprocess
@@ -96,7 +98,24 @@ send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
 tools = wait_reply(2)
 names = [t["name"] for t in tools["result"]["tools"]] if tools else []
-results.append(("tools/list", len(names), names))
+expected = {
+    "inspect_project", "check_environment", "probe_output_directory", "check_fields",
+    "estimate_material", "generate_materials", "verify_materials", "review_manual",
+    "export_manual", "explain_rules",
+}
+results.append(("tools/list", sorted(names) == sorted(expected), names))
+for tool in (tools or {}).get("result", {}).get("tools", []):
+    name = tool["name"]
+    hints = tool.get("annotations", {})
+    writable = name in {"generate_materials", "export_manual", "probe_output_directory"}
+    valid = (
+        hints.get("readOnlyHint") is (not writable)
+        and hints.get("destructiveHint") is (name == "generate_materials")
+        and hints.get("idempotentHint") is (not writable)
+        and hints.get("openWorldHint") is False
+        and all(s.get("description") for s in tool["inputSchema"].get("properties", {}).values())
+    )
+    results.append((f"schema {name}", valid, ""))
 
 send(
     {
@@ -114,9 +133,8 @@ if call and "result" in call:
 results.append(("tools/call explain_rules", bool(text), f"{len(text)} chars"))
 
 # A real generation through the MCP surface, into a temp directory.
-import tempfile
-
-tmp = Path(tempfile.mkdtemp())
+scratch = tempfile.TemporaryDirectory(prefix="hag-probe-")
+tmp = Path(scratch.name)
 proj = tmp / "proj"
 proj.mkdir()
 (proj / "sample.hag.json").write_text('{"owner":"PROFILE_SAMPLE"}', encoding="utf-8")
@@ -184,8 +202,62 @@ if gen and "result" in gen:
 else:
     results.append(("tools/call generate_materials", False, gen))
 
-proc.terminate()
-time.sleep(0.5)
+def check_call(number, name, args, predicate):
+    send({"jsonrpc": "2.0", "id": number, "method": "tools/call",
+          "params": {"name": name, "arguments": args}})
+    reply = wait_reply(number, timeout=90)
+    try:
+        result = reply["result"]
+        data = result.get("structuredContent") or json.loads(result["content"][0]["text"])
+        passed = not result.get("isError") and predicate(data)
+        detail = "" if passed else data.get("error", data.get("summary", "unexpected result"))
+    except (KeyError, IndexError, ValueError, TypeError) as exc:
+        passed, detail = False, type(exc).__name__
+    results.append((f"tools/call {name}", passed, detail))
+
+
+out = tmp / "out"
+missing = tmp / "future-output"
+check_call(5, "check_environment", {"output_dir": str(missing)},
+           lambda d: d["ok"] and d["write_tested"] is False and not missing.exists())
+sentinel = tmp / ".hag-write-test"
+sentinel.write_bytes(b"KEEP")
+check_call(6, "probe_output_directory", {"output_dir": str(tmp)},
+           lambda d: d["ok"] and sentinel.exists() and sentinel.read_bytes() == b"KEEP"
+           and not list(tmp.glob(".hag-write-test-*.tmp")))
+check_call(7, "verify_materials", {"output_dir": str(out)},
+           lambda d: d["ok"] and d["rendered_pages"] == 60)
+check_call(8, "check_fields", {"fields": {}},
+           lambda d: not d["ok"] and d["issues"] and d["next"])
+check_call(9, "inspect_project", {"project_root": str(proj)},
+           lambda d: d["source_files"] == 10 and d["skipped_by_reason"]["secret"] == 1)
+check_call(10, "estimate_material", {"project_root": str(proj)},
+           lambda d: d["ok"] and d["rendered_pages"] == 60)
+chapters = [
+    {"title": t, "body": "手册样稿使用本地模拟资料。"}
+    for t in ("说明", "功能特点", "系统要求", "各功能页面/模块", "常见问题解答", "术语表")
+]
+manual = {"software_name": "样本系统", "version": "V1.0", "chapters": chapters}
+check_call(11, "review_manual", dict(manual, total_pages=20),
+           lambda d: d["ok"] and d["budget"]["submitted_pages"] == 20)
+draft = tmp / "sample.docx"
+check_call(12, "export_manual", dict(manual, output_path=str(draft)),
+           lambda d: d["ok"] and d["draft"] and zipfile.is_zipfile(draft))
+form = out / "正式资料" / "申请表信息.txt"
+if form.is_file():
+    form.write_bytes(b"CHANGED")
+    check_call(13, "verify_materials", {"output_dir": str(out)},
+               lambda d: not d["ok"] and any(c["status"] == "fail" for c in d["checks"]))
+else:
+    results.append(("tamper detection", False, "form missing"))
+
+proc.stdin.close()
+try:
+    proc.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    proc.terminate()
+    proc.wait(timeout=10)
+scratch.cleanup()
 
 print("\n=== MCP over packaged executable ===")
 ok = True

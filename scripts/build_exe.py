@@ -11,8 +11,8 @@ no Python installation required on the target machine.
 
 from __future__ import annotations
 
-import os
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -27,6 +27,7 @@ BUILD = ROOT / "build"
 # by scanning alone. Missing any of these shows up as a crash at runtime.
 HIDDEN_IMPORTS = [
     "fpdf",
+    "docx",
     "fontTools",
     "fontTools.ttLib",
     "fontTools.pens",
@@ -132,7 +133,6 @@ def build(*, console: bool = False, lite: bool = False) -> Path:
             "pydantic",
             "pydantic_core",
             "PIL",
-            "lxml",
             "httpx",
             "httpcore",
             "h11",

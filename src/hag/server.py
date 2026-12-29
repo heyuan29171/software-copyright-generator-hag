@@ -12,10 +12,13 @@ user what went wrong.
 
 from __future__ import annotations
 
+from collections import Counter
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Annotated, Any
 
 from .application import (
+    AcquisitionMode,
     ApplicationFields,
     DevelopmentMode,
     PublicationStatus,
@@ -25,9 +28,10 @@ from .application import (
     format_dev_tools,
     validate,
 )
-from .build import build_materials
-from .discovery import discover, summarize_by_suffix
-from .layout import LINES_PER_PAGE
+from .build import DEFAULT_OUTPUT_DIRNAME, build_materials
+from .discovery import discover, local_directory, summarize_by_suffix
+from .layout import LINES_PER_PAGE, MANUAL_REQUIRED_CHAPTERS
+from .manual import ManualError, from_outline, plan_pages, validate_structure
 from .pipeline import PipelineError
 
 try:  # pragma: no cover - exercised only when the SDK is present
@@ -53,184 +57,195 @@ except ImportError:  # pragma: no cover
 
 
 _PROJECT_ROOT_DESCRIPTION = (
-    "Project directory path; absolute or relative to the current working directory. "
-    "Read locally without modifying source files."
+    "Local project directory, absolute or relative to the current working directory. "
+    "Choose the smallest directory containing the source you want to inspect."
 )
 _INCLUDE_DESCRIPTION = (
-    "Optional glob-style include filters, e.g. ['src/**', '*.py']; "
-    "exclude takes precedence over include."
+    "Optional case-insensitive project-relative filters. *.py matches basenames at "
+    "any depth, src/** matches the src tree, and plain strings match substrings."
 )
 _EXCLUDE_DESCRIPTION = (
-    "Optional glob-style exclude filters, e.g. ['**/tests/**', '*.min.js']; "
-    "exclude takes precedence over include."
+    "Filters to omit, using include syntax, e.g. ['**/tests/**', '*.min.js']. "
+    "Applied after include. An empty list omits nothing extra."
 )
 _APPLICATION_FIELDS_DESCRIPTION = (
-    "Application form fields mapping validated locally (no network access, no disk "
-    "writes, never throws exceptions). Keys: software_name (required), short_name, "
-    "version (required), category, development_completed (required, YYYY-MM-DD), "
-    "development_mode, work_type, publication_status, first_publication_date "
-    "(required when published), first_publication_place (required when published), "
-    "owner (required), owner_category, owner_country, owner_province, owner_id_type, "
-    "owner_id_number, rights_scope, acquisition_mode, dev_hardware, run_hardware, "
-    "dev_os, dev_tools, dev_ide, run_platform, run_support, languages, "
-    "source_line_count, purpose, domain, main_functions, tech_features, page_count. "
-    "Returns ok, issue_count, and issues."
+    "Application fields. No network access, no disk writes. Validation returns ok, "
+    "issue_count and issues instead of exceptions. Keys: software_name (required), "
+    "short_name, version (required), category, development_completed (required, YYYY-MM-DD), "
+    "development_mode, work_type, publication_status (已发表 or 未发表), first_publication_date "
+    "(YYYY-MM-DD), first_publication_place, owner (required), owner_category, owner_country, "
+    "owner_province, owner_id_type, owner_id_number, rights_scope, acquisition_mode "
+    "(原始取得 or 继受取得), dev_hardware, run_hardware, dev_os, dev_tools, dev_ide, "
+    "run_platform, run_support, languages, source_line_count, purpose, domain, "
+    "main_functions, tech_features, page_count."
+)
+_CHAPTERS_DESCRIPTION = (
+    "Ordered chapters with title and body. Required titles in order: "
+    + " → ".join(MANUAL_REQUIRED_CHAPTERS)
+    + ". Extra chapters before the last two need reason and evidence. Optional figures "
+    "is an array of {index, caption}, starting at 1 within each chapter. "
+    "Legacy image_path values are ignored, no images are read."
 )
 
 
 TOOL_DESCRIPTIONS = {
     "inspect_project": (
-        "Local read-only scan of a project directory: reports detected languages, "
-        "candidate source files with usable line counts, and skipped files with "
-        "reasons. project_root may be absolute or relative to the current working "
-        "directory. Run this first, then call estimate_material to estimate pages or "
-        "generate_materials to generate files. No network access and no disk writes."
+        "Run this local read-only inventory before estimate_material or generate_materials. "
+        "It skips dependency/build trees, links, private configs, binary/generated files "
+        "and files over 2 MiB. See counts by suffix and reason, plus the first 100 "
+        "candidates and skips per list. Use an absolute path when the current working directory "
+        "is uncertain. For cleaned line counts and page ranges use estimate_material."
     ),
     "estimate_material": (
-        "Local read-only dry run that estimates how selected files split into "
-        "identifying material as the front 30 pages and back 30 pages (first 30 and "
-        "last 30), at 50 lines per page (30+30 = 60 pages total), without rendering or "
-        "writing to disk. Run "
-        "inspect_project first; call generate_materials to actually generate files. "
-        "include/exclude are glob-style filters (e.g. ['src/**', '*.py'] and "
-        "['**/tests/**']) and exclude takes precedence."
+        "Local dry run after inspect_project. Preview selected lines and file ranges "
+        "without rendering a PDF or writing to disk. Uses 50 lines/page, all pages "
+        "below 60 or the front and back 30. With both filters, exclude takes precedence. "
+        "Match generate_materials filters, output_dir and cleaning options for a "
+        "comparable estimate. Use explain_rules for the static rules."
     ),
     "generate_materials": (
-        "Local read/write tool that generates the source-code PDF, application form "
-        "values, and verification report in output_dir, overwriting same-name files "
-        "without backups. Before a long run, call inspect_project and estimate_material, "
-        "plus check_fields and check_environment as needed. Returns ok=false with "
-        "blocking reasons instead of raising exceptions. The default output_dir is "
-        "软件著作权申请资料 under project_root. mask_secrets defaults to true and "
-        "masks secrets/credentials, private IPs, mainland mobile phone numbers, and email "
-        "addresses with **** before writing the PDF; set false only after confirming "
-        "there is no sensitive content, as false writes values verbatim. drop_cjk "
-        "defaults to false; true removes Chinese-only explanation lines with no code "
-        "and changes the rendered source."
+        "Write a local code PDF, manifest and audit report. Omit fields to skip form output. "
+        "Overwrites same-name files without backups. Preview with inspect_project and "
+        "estimate_material, then check_fields and check_environment. Keep mask_secrets "
+        "on unless the user has reviewed the source. It masks code only, not the form. "
+        "drop_cjk changes extracted text. On ok=false, files may still exist. Resolve "
+        "blocking fixes or the error hint before retrying. On success run verify_materials."
     ),
     "check_fields": (
-        "Local validation of application form fields against built-in rules: no "
-        "network access, no disk writes, and no exceptions. Use this to validate and "
-        "fix fields before calling generate_materials; it does not generate materials "
-        "or files. Returns ok, issue_count, and issues (each with field, message, "
-        "authority, and blocking)."
-    ),
-    "explain_rules": (
-        "Local read-only tool returning built-in static layout rules and their "
-        "authority (lines per page, 30+30 page limits, headers, comments, and "
-        "application form handling); it does not read any project or use the network. "
-        "Use inspect_project to analyze a project and estimate_material to estimate "
-        "pages."
+        "Validate a local form before generate_materials. It does not generate or edit "
+        "files. Publication status 已发表 requires both first publication date and place. "
+        "Explicit dev_tools overrides dev_os plus dev_ide. Correct the reported fields "
+        "yourself and recheck. Validation returns issues with blocking flags and "
+        "issue_count, no exceptions, no network access and no disk writes."
     ),
     "check_environment": (
-        "Local diagnostic to run before a long generate_materials call: checks Python "
-        "version, PDF generation/read libraries, fonts, and output-directory "
-        "writability. Does not install dependencies or modify project files. Checks "
-        "the current working directory when output_dir is omitted, or output_dir when "
-        "provided; it may create a missing output directory and briefly writes/removes "
-        "a .hag-write-test probe. No network access."
+        "Check local Python, PDF libraries, fonts and output path before generate_materials. "
+        "Read-only. Does not install dependencies, create directories or test writes. "
+        "Use the intended output_dir to avoid checking the current working directory. "
+        "Only call probe_output_directory if the user requests a real write test."
+    ),
+    "probe_output_directory": (
+        "Test local write access only when explicitly requested, after check_environment. "
+        "Creates, writes and removes a unique temporary file in an existing directory. "
+        "Never creates the directory or overwrites existing files. Cleanup errors are "
+        "reported. Use check_environment for a read-only assessment."
     ),
     "review_manual": (
-        "Local read-only validation of a manual outline: checks the six required "
-        "chapters, their structure and order, FAQ/glossary placement, project-chapter "
-        "reason/evidence, "
-        "continuous figure numbering, and the page budget. No disk writes and no "
-        "network access. This validates manual structure only and is distinct from "
-        "generate_materials, which generates source-code materials and files."
+        "Check a local manual outline and planned page budget before export_manual. "
+        "Validates chapter order, extra chapter rationale, FAQ/glossary placement and "
+        "figure numbering. Under 60 pages includes all pages, otherwise front and back 30. "
+        "Read-only, no disk writes or network access. Use generate_materials for source code."
+    ),
+    "export_manual": (
+        "Create a new local Word draft from supplied chapter text after review_manual. "
+        "Requires nonempty bodies and an unused .docx path. Adds headings, contents, "
+        "page fields and visible screenshot slots. Never opens image paths or rewrites "
+        "the prose. Insert screenshots and update page fields in Word before final review."
+    ),
+    "verify_materials": (
+        "Recheck an existing local generate_materials output without regenerating it. "
+        "Compare the manifest, artifact sizes and hashes, PDF page count, form values "
+        "when listed, and blocking report status. Review warnings and extra files "
+        "before sharing. This checks consistency, not filing approval or authenticity."
+    ),
+    "explain_rules": (
+        "Explain the built-in static layout and form rules with their sources. "
+        "This local lookup does not read project files. Use inspect_project for a "
+        "specific project and estimate_material for page counts."
     ),
 }
 
 
-def _enum_value(enum_type: Any, value: Any, field_name: str) -> Any:
-    try:
-        return enum_type(value)
-    except ValueError as exc:
-        allowed = "、".join(str(item.value) for item in enum_type)
-        raise ValueError(f"{field_name} 取值「{value}」无效，可选值：{allowed}") from exc
+_FIELD_ENUMS = {
+    "category": SoftwareCategory,
+    "development_mode": DevelopmentMode,
+    "work_type": WorkType,
+    "publication_status": PublicationStatus,
+    "rights_scope": RightsScope,
+    "acquisition_mode": AcquisitionMode,
+}
+_FIELD_KEYS = {item.name for item in dataclass_fields(ApplicationFields)} - {"extra"}
+
+
+class _FieldError(ValueError):
+    def __init__(self, field: str, message: str) -> None:
+        self.field = field
+        super().__init__(message)
 
 
 def _fields_from_payload(payload: dict[str, Any]) -> ApplicationFields:
-    """Build ApplicationFields from loosely-typed tool input."""
+    """Handle every documented key, without echoing personal values on failure."""
+    if not isinstance(payload, dict):
+        raise _FieldError("fields", "请用对象传入申请表字段")
+    if payload.keys() - _FIELD_KEYS - {"dev_ide"}:
+        raise _FieldError("fields", "存在未识别的字段名，请对照 check_fields 的参数表")
     fields = ApplicationFields()
-
-    mapping = {
-        "software_name": "software_name",
-        "short_name": "short_name",
-        "version": "version",
-        "development_completed": "development_completed",
-        "first_publication_date": "first_publication_date",
-        "first_publication_place": "first_publication_place",
-        "owner": "owner",
-        "owner_category": "owner_category",
-        "owner_country": "owner_country",
-        "owner_province": "owner_province",
-        "owner_id_type": "owner_id_type",
-        "owner_id_number": "owner_id_number",
-        "dev_hardware": "dev_hardware",
-        "run_hardware": "run_hardware",
-        "dev_os": "dev_os",
-        "run_platform": "run_platform",
-        "run_support": "run_support",
-        "languages": "languages",
-        "source_line_count": "source_line_count",
-        "purpose": "purpose",
-        "domain": "domain",
-        "main_functions": "main_functions",
-        "tech_features": "tech_features",
-        "page_count": "page_count",
-    }
-    for key, attr in mapping.items():
-        if key in payload and payload[key] is not None:
-            setattr(fields, attr, str(payload[key]))
-
-    # Development tools is either given ready-made or composed from OS and IDE.
-    if payload.get("dev_tools"):
-        fields.dev_tools = str(payload["dev_tools"])
-    elif payload.get("dev_os") or payload.get("dev_ide"):
-        fields.dev_tools = format_dev_tools(
-            str(payload.get("dev_os", "")), str(payload.get("dev_ide", ""))
-        )
-
-    if payload.get("category"):
-        fields.category = _enum_value(SoftwareCategory, payload["category"], "category")
-    if payload.get("development_mode"):
-        fields.development_mode = _enum_value(
-            DevelopmentMode, payload["development_mode"], "development_mode"
-        )
-    if payload.get("work_type"):
-        fields.work_type = _enum_value(WorkType, payload["work_type"], "work_type")
-    if payload.get("publication_status"):
-        fields.publication_status = _enum_value(
-            PublicationStatus, payload["publication_status"], "publication_status"
-        )
-    if payload.get("rights_scope"):
-        fields.rights_scope = _enum_value(
-            RightsScope, payload["rights_scope"], "rights_scope"
-        )
-
+    for key, value in payload.items():
+        if value is None:
+            continue
+        if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+            raise _FieldError(key, f"{key} 应为文本或数字")
+        if key == "dev_ide":
+            continue
+        enum_type = _FIELD_ENUMS.get(key)
+        if enum_type is not None:
+            if value == "":
+                continue
+            try:
+                setattr(fields, key, enum_type(value))
+            except ValueError as exc:
+                allowed = "、".join(item.value for item in enum_type)
+                raise _FieldError(key, f"{key} 取值无效，可选值为{allowed}") from exc
+        else:
+            setattr(fields, key, str(value))
+    if not fields.dev_tools and (fields.dev_os or payload.get("dev_ide")):
+        fields.dev_tools = format_dev_tools(fields.dev_os, str(payload.get("dev_ide") or ""))
     return fields
+
+
+def _problem(error: str, hint: str, *, retry: str) -> dict[str, Any]:
+    return {"ok": False, "error": error, "hint": hint, "next": f"{hint}。请重试 {retry}。"}
+
+
+def _bad_root(project_root: str, retry: str) -> dict[str, Any]:
+    return _problem(
+        f"not a directory: {project_root}",
+        "请将 project_root 指向已存在且可读取的源码目录",
+        retry=retry,
+    )
 
 
 def inspect_project(
     project_root: Annotated[str, Field(description=_PROJECT_ROOT_DESCRIPTION)],
 ) -> dict[str, Any]:
-    """Scan a project without modifying anything."""
-    root = Path(project_root)
-    if not root.is_dir():
-        return {"ok": False, "error": f"not a directory: {project_root}"}
+    """Inventory candidates before cleaning, with bounded, privacy-aware previews."""
+    try:
+        if not project_root.strip():
+            return _bad_root(project_root, "inspect_project")
+        root = local_directory(Path(project_root))
+        result = discover(root)
+    except (OSError, ValueError, RuntimeError):
+        return _bad_root(project_root, "inspect_project")
 
-    result = discover(root)
+    limit = 100
+    preview = {
+        "skipped_count": len(result.skipped),
+        "skipped_by_reason": dict(Counter(s.reason.value for s in result.skipped)),
+        "skipped_truncated": len(result.skipped) > limit,
+        "skipped": [
+            {"path": s.report_name, "reason": s.reason.value, "detail": s.detail}
+            for s in result.skipped[:limit]
+        ],
+    }
     if not result.sources:
         return {
-            "ok": False,
-            "error": "no source files found",
-            "skipped": [
-                {"path": s.report_name, "reason": s.reason.value, "detail": s.detail}
-                for s in result.skipped[:50]
-            ],
+            **_problem("no source files found", "请核对项目目录与跳过原因", retry="inspect_project"),
+            **preview,
+            "source_files": 0,
+            "candidates": [],
+            "candidates_truncated": False,
         }
 
-    summary = summarize_by_suffix(result.sources)
     return {
         "ok": True,
         "project_root": str(root),
@@ -238,14 +253,15 @@ def inspect_project(
         "total_bytes": result.total_bytes,
         "by_suffix": [
             {"suffix": suffix, "files": count, "bytes": size}
-            for suffix, count, size in summary
+            for suffix, count, size in summarize_by_suffix(result.sources)
         ],
-        "skipped_count": len(result.skipped),
-        "skipped": [
-            {"path": s.report_name, "reason": s.reason.value, "detail": s.detail}
-            for s in result.skipped[:100]
+        "candidates": [
+            {"path": item.rel_path, "bytes": item.size, "raw_lines": len(item.text.splitlines())}
+            for item in result.sources[:limit]
         ],
-        "next": "call estimate_material to see how these files would be split",
+        "candidates_truncated": len(result.sources) > limit,
+        **preview,
+        "next": "请用 estimate_material 查看清理后的行数和入选范围。",
     }
 
 
@@ -253,26 +269,40 @@ def estimate_material(
     project_root: Annotated[str, Field(description=_PROJECT_ROOT_DESCRIPTION)],
     include: Annotated[list[str] | None, Field(description=_INCLUDE_DESCRIPTION)] = None,
     exclude: Annotated[list[str] | None, Field(description=_EXCLUDE_DESCRIPTION)] = None,
+    output_dir: Annotated[
+        str | None,
+        Field(description="Intended output directory to exclude from input. No files are created."),
+    ] = None,
+    drop_cjk: Annotated[
+        bool, Field(description="Match generate_materials.drop_cjk when previewing cleaned lines.")
+    ] = False,
+    mask_secrets: Annotated[
+        bool, Field(description="Preview masking before wrapping. Default true, returns no code.")
+    ] = True,
 ) -> dict[str, Any]:
     """Predict the page split without rendering."""
-    from .pipeline import PipelineError, run_code_pipeline
-    from .render_pdf import HeaderSpec
-
-    root = Path(project_root)
-    if not root.is_dir():
-        return {"ok": False, "error": f"not a directory: {project_root}"}
+    from .pipeline import run_code_pipeline
+    from .render_pdf import FontError, HeaderSpec, RenderError
 
     try:
+        if not project_root.strip():
+            return _bad_root(project_root, "estimate_material")
+        root = local_directory(Path(project_root))
+        out = (local_directory(Path(output_dir), allow_missing=True)
+               if output_dir else root / DEFAULT_OUTPUT_DIRNAME)
+        excluded = [out / "正式资料" if out == root else out]
         result = run_code_pipeline(
             root,
             root / "unused.pdf",
             HeaderSpec("placeholder", "V1.0"),
-            include=include,
-            exclude=exclude,
-            render=False,
+            include=include, exclude=exclude, exclude_dirs=excluded,
+            drop_cjk=drop_cjk, mask_secrets=mask_secrets, render=False,
         )
-    except PipelineError as exc:
-        return {"ok": False, "error": str(exc)}
+    except (PipelineError, FontError, RenderError, OSError, ValueError, RuntimeError) as exc:
+        return _problem(
+            str(exc), "先用 inspect_project 核对候选文件，再检查筛选条件、字体与脱敏提示",
+            retry="estimate_material",
+        )
 
     selection = result.selection
     return {
@@ -287,6 +317,9 @@ def estimate_material(
         "selected_files": result.selected_files(),
         "selected_ranges": result.selected_ranges(),
         "masked_rows": result.cleaned.mask_report.total_replacements,
+        "masking_enabled": mask_secrets,
+        "mask_summary": result.cleaned.mask_report.summary(),
+        "next": "请核对入选范围，把同一组筛选和清理参数传给 generate_materials。",
         "lines_per_page": LINES_PER_PAGE,
         "exact_30_30": selection.exact,
         "warnings": list(selection.warnings),
@@ -332,8 +365,9 @@ def generate_materials(
         dict[str, Any] | None,
         Field(
             description=(
-                "Optional application form fields mapping (same keys as check_fields). "
-                "software_name, version, and rendered page count are enforced by generation."
+                "Omit to leave any existing form untouched. If supplied, use check_fields "
+                "keys, including owner and development_completed. Names and versions must "
+                "match the header. Page count comes from the rendered PDF."
             )
         ),
     ] = None,
@@ -367,15 +401,42 @@ def generate_materials(
     Chinese. `drop_cjk` additionally deletes lines that are Chinese prose with
     no code; that alters the source, so it is opt-in.
     """
+    if not project_root.strip():
+        return _bad_root(project_root, "generate_materials")
     if not software_name.strip():
-        return {"ok": False, "error": "software_name is required"}
-    if not version.strip():
-        return {"ok": False, "error": "version is required"}
-
+        return _problem("software_name is required", "请补充软件全称", retry="generate_materials")
+    if (not version.strip() or any(ord(ch) < 32 for ch in version)
+            or version.splitlines() != [version]):
+        return _problem("version is required", "请填写单行版本号", retry="generate_materials")
+    if output_dir is not None and not output_dir.strip():
+        return _problem(
+            "output_dir is blank", "请指定有效的输出目录或省略 output_dir",
+            retry="generate_materials",
+        )
     try:
-        parsed = _fields_from_payload(fields or {})
-    except ValueError as exc:
-        return {"ok": False, "error": f"字段取值无效：{exc}"}
+        parsed = _fields_from_payload(fields) if fields is not None else None
+    except _FieldError as exc:
+        return _problem(str(exc), "请先用 check_fields 校验并修正字段", retry="generate_materials")
+    if parsed is not None:
+        # Validate supplied values before touching a previous output directory.
+        parsed.software_name = parsed.software_name or software_name
+        parsed.version = parsed.version or version
+        issues = validate(parsed)
+        if parsed.software_name != software_name or parsed.version != version:
+            return _problem(
+                "申请表中的软件全称或版本与页眉不一致", "请统一软件全称和版本",
+                retry="generate_materials",
+            )
+        if issues:
+            return {
+                "ok": False, "files": [], "form_written": False,
+                "blocking": [
+                    {"id": "I-14", "name": f"申请表 · {issue.field_name}",
+                     "detail": issue.message, "fix": "修正字段后重试"}
+                    for issue in issues
+                ],
+                "next": "未写入文件。请用 check_fields 核对申请表并修正后重试 generate_materials。",
+            }
     try:
         built = build_materials(
             Path(project_root),
@@ -389,21 +450,39 @@ def generate_materials(
             mask_secrets=mask_secrets,
         )
     except PipelineError as exc:
-        return {"ok": False, "error": str(exc)}
-    except OSError as exc:
-        return {
-            "ok": False,
-            "error": f"文件系统错误：{exc.strerror or exc}",
-            "hint": "检查输出目录是否可写，以及软件全称是否含有路径非法字符",
-        }
+        return _problem(
+            str(exc), "请检查 project_root、软件全称和输出路径是否有效",
+            retry="generate_materials",
+        )
+    except (OSError, ValueError) as exc:
+        return _problem(
+            f"文件或参数错误：{getattr(exc, 'strerror', None) or exc}",
+            "请检查目录权限、文件占用和输入格式，必要时换一个空目录",
+            retry="generate_materials",
+        )
     except Exception as exc:
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        return _problem(
+            f"生成失败（{type(exc).__name__}）",
+            "请运行 check_environment 并检查输出文件。若仍失败，请记录错误类型",
+            retry="generate_materials",
+        )
 
     pipeline = built.pipeline
+    if built.ok and parsed is None:
+        advice = "本次未生成申请表。请用 verify_materials 复核材料，勿误用旧版表格。"
+    elif built.ok:
+        advice = "请运行 verify_materials 复核输出目录，再核对报告和申请表信息。"
+    elif pipeline is None:
+        advice = "请检查 I-2 的失败原因、源码和筛选条件，先运行 estimate_material，再重新生成。"
+    elif any(item.check_id == "I-14" for item in built.report.failures):
+        advice = "请用 check_fields 核对申请表，逐项修正 blocking 后再调用 generate_materials。"
+    else:
+        advice = "请按 blocking 中的 fix 提示修正后重新生成，勿提交当前文件。"
     return {
         "ok": built.ok,
         "output_dir": str(built.output_dir),
         "files": [str(p) for p in built.files],
+        "form_written": any(p.name == "申请表信息.txt" for p in built.files),
         "rendered_pages": pipeline.rendered_pages if pipeline else 0,
         "front_pages": pipeline.selection.front_pages if pipeline else 0,
         "back_pages": pipeline.selection.back_pages if pipeline else 0,
@@ -417,11 +496,7 @@ def generate_materials(
             for c in built.report.warnings
         ],
         "report": str(built.output_dir / "校验报告.md"),
-        "next": (
-            "review 校验报告.md, then fill the online form using 申请表信息.txt"
-            if built.ok
-            else "fix the blocking items, then call generate_materials again"
-        ),
+        "next": advice,
     }
 
 
@@ -431,12 +506,15 @@ def check_fields(
     """Validate form values without generating anything."""
     try:
         parsed = _fields_from_payload(fields)
-    except ValueError as exc:
+    except _FieldError as exc:
         return {
             "ok": False,
-            "error": f"字段取值无效：{exc}",
-            "issue_count": 0,
-            "issues": [],
+            "error": str(exc),
+            "issue_count": 1,
+            "issues": [
+                {"field": exc.field, "message": str(exc), "authority": "字段格式", "blocking": True}
+            ],
+            "next": "请修正字段名或取值后重新调用 check_fields。",
         }
     issues = validate(parsed)
     return {
@@ -451,103 +529,39 @@ def check_fields(
             }
             for i in issues
         ],
+        "next": (
+            "请自行修正 issues 列出的字段后重新调用 check_fields。"
+            if issues else "字段检查通过，可以用 generate_materials 生成材料。"
+        ),
     }
 
 
 def review_manual(
-    software_name: Annotated[
-        str,
-        Field(
-            description=(
-                "Required software full name; checked for manual header consistency."
-            )
-        ),
-    ],
-    version: Annotated[
-        str,
-        Field(
-            description=(
-                "Required version string, e.g. 'V1.0'; checked for manual header consistency."
-            )
-        ),
-    ],
-    chapters: Annotated[
-        list[dict[str, Any]],
-        Field(
-            description=(
-                "Ordered chapter objects; each has title and body. Project-specific "
-                "chapters also require non-empty reason and evidence. Optional figures "
-                "is a list of objects with index (1-based, continuous per chapter), "
-                "caption (non-empty), and optional image_path."
-            )
-        ),
-    ],
+    software_name: Annotated[str, Field(description="Full name to use in the manual header.")],
+    version: Annotated[str, Field(description="Version matching the application, e.g. V1.0.")],
+    chapters: Annotated[list[dict[str, Any]], Field(description=_CHAPTERS_DESCRIPTION)],
     total_pages: Annotated[
-        int,
-        Field(
-            description=(
-                "Planned total manual pages as a positive integer; used for the page "
-                "budget (all pages under 60, otherwise front 30 + back 30)."
-            )
-        ),
+        int, Field(description="Positive planned page count from the contents page onwards.")
     ],
 ) -> dict[str, Any]:
-    """Validate a manual outline and report the page budget.
+    """Validate a manual outline, without inferring its rendered page count."""
+    from .manual import chapter_number
 
-    A chapter is a dict with ``title`` and ``body``; project-specific chapters
-    additionally carry ``reason`` and ``evidence``, and any chapter may carry a
-    ``figures`` list of ``{"index": 1, "caption": "..."}``.
-    """
-    from .manual import (
-        Chapter,
-        ChapterKind,
-        Figure,
-        Manual,
-        ManualError,
-        chapter_number,
-        plan_pages,
-        validate_structure,
-    )
-
-    manual = Manual(software_name=software_name, version=version)
-    required = {
-        "说明",
-        "功能特点",
-        "系统要求",
-        "各功能页面/模块",
-        "常见问题解答",
-        "术语表",
-    }
-
-    for position, raw in enumerate(chapters, start=1):
-        title = str(raw.get("title", "")).strip()
-        kind = (
-            ChapterKind.REQUIRED if title in required else ChapterKind.PROJECT_SPECIFIC
-        )
-        figures = [
-            Figure(
-                chapter_number=str(position),
-                index=int(fig.get("index", 0)),
-                caption=str(fig.get("caption", "")),
-                image_path=fig.get("image_path"),
-            )
-            for fig in raw.get("figures", []) or []
-        ]
-        manual.chapters.append(
-            Chapter(
-                title=title,
-                body=str(raw.get("body", "")),
-                kind=kind,
-                figures=figures,
-                reason=str(raw.get("reason", "")),
-                evidence=str(raw.get("evidence", "")),
-            )
-        )
-
+    try:
+        manual = from_outline(software_name, version, chapters)
+    except ManualError as exc:
+        return {
+            "ok": False, "problem_count": 1, "problems": [str(exc)],
+            "chapters": [], "budget": {},
+            "next": "请修正章节或图注字段后重试 review_manual。",
+        }
     problems = validate_structure(manual)
+    empty = [i for i, chapter in enumerate(manual.chapters, 1) if not chapter.body.strip()]
 
     budget: dict[str, Any] = {}
     try:
+        if type(total_pages) is not int or total_pages < 1:
+            raise ManualError("total_pages 应为正整数，请从目录页开始计数")
         planned = plan_pages(total_pages)
         budget = {
             "total_pages": planned.total_pages,
@@ -568,30 +582,56 @@ def review_manual(
             f"{chapter_number(i)}、{c.title}" for i, c in enumerate(manual.chapters, 1)
         ],
         "budget": budget,
+        "missing_bodies": empty,
+        "next": (
+            "请按 problems 调整大纲或页数，再运行 review_manual。" if problems else
+            "请补充 missing_bodies 对应章节的正文后再导出。" if empty else
+            "可用 export_manual 排版 Word 草稿，插图后请重新核对实际页数。"
+        ),
+    }
+
+
+def export_manual(
+    software_name: Annotated[str, Field(description="Full software name used in every header.")],
+    version: Annotated[str, Field(description="Exact version, including any leading V.")],
+    chapters: Annotated[list[dict[str, Any]], Field(description=_CHAPTERS_DESCRIPTION)],
+    output_path: Annotated[
+        str, Field(description="New .docx file in an existing local folder. Never overwritten.")
+    ],
+) -> dict[str, Any]:
+    """Format supplied text only. No inferred screenshots, facts or final page counts."""
+    from .manual_export import export_draft
+
+    try:
+        manual = from_outline(software_name, version, chapters)
+        target = Path(output_path)
+        slots = export_draft(manual, target)
+    except FileExistsError:
+        return _problem("文件已存在", "请指定一个未使用的 .docx 文件名", retry="export_manual")
+    except ManualError as exc:
+        return _problem(str(exc), "请按提示修正章节或导出设置", retry="export_manual")
+    except (OSError, ValueError):
+        return _problem("无法写入手册草稿", "请检查文件名和目录权限", retry="export_manual")
+    return {
+        "ok": True,
+        "draft": True,
+        "output_path": str(target),
+        "chapter_count": len(manual.chapters),
+        "screenshot_slots": slots,
+        "next": (
+            f"请在 Word 中补齐 {slots} 处截图，" if slots else "请在 Word 中检查版式，"
+        ) + "全选并按 F9 更新页码，核对正文和实际页数后再导出 PDF。",
     }
 
 
 def check_environment(
     output_dir: Annotated[
         str | None,
-        Field(
-            description=(
-                "Optional output directory to check; when omitted, checks the current "
-                "working directory. May create a missing directory and briefly "
-                "writes/removes a .hag-write-test probe; does not install dependencies "
-                "or modify project files."
-            )
-        ),
+        Field(description="Output path to assess, defaulting to the current working directory. "
+                          "A missing folder is not created. Permissions are estimated only."),
     ] = None,
 ) -> dict[str, Any]:
-    """Report whether this machine can produce material.
-
-    Answers the question a user has before a long run: are the PDF library,
-    fonts and output directory all usable? A missing font is cheap to fix now
-    and expensive to discover halfway through.
-    """
-    from pathlib import Path
-
+    """Read-only preflight. Probe writes require a separate tool call."""
     from .environment import run_all
 
     report = run_all(Path(output_dir) if output_dir else None)
@@ -607,7 +647,43 @@ def check_environment(
             for i in report.items
         ],
         "summary": report.to_text(),
+        "write_tested": False,
+        "next": ("未实际写入。如需实测，请主动选择 probe_output_directory。"
+                 if report.can_run else "请按 checks 中的 fix 修正问题后重试。"),
     }
+
+
+def probe_output_directory(
+    output_dir: Annotated[
+        str, Field(description="Existing local directory explicitly approved for a temporary write.")
+    ],
+) -> dict[str, Any]:
+    """Opt-in only. Do not default to writing in the server working directory."""
+    from .environment import Status, check_output_writable
+
+    if not output_dir.strip():
+        return _problem("请选择已有目录", "请指定 output_dir", retry="probe_output_directory")
+    item = check_output_writable(Path(output_dir))
+    return {
+        "ok": item.status is Status.OK,
+        "summary": item.detail,
+        "next": item.fix or "试写成功，可继续生成材料。",
+    }
+
+
+def verify_materials(
+    output_dir: Annotated[
+        str,
+        Field(description="Existing local output folder containing 代码提取清单.json and "
+                          "校验报告.md. Select the parent of 正式资料. Files up to 64 MiB."),
+    ],
+) -> dict[str, Any]:
+    """Check the saved material independently of the source project."""
+    from .verification import verify_materials as verify_directory
+
+    if not output_dir.strip():
+        return _problem("请选择已有输出目录", "请指定 output_dir", retry="verify_materials")
+    return verify_directory(Path(output_dir))
 
 
 def explain_rules() -> dict[str, Any]:
@@ -625,7 +701,7 @@ def explain_rules() -> dict[str, Any]:
         "pages": {
             "value": "front 30 + back 30",
             "authority": "第十条；不足60页提交全部",
-            "note": "Split points must fall on file boundaries, never mid-function.",
+            "note": "HAG can split a large file at a suitable line boundary after cleaning.",
         },
         "header": {
             "value": "left: software name + version; top right: page number",
@@ -685,13 +761,27 @@ def create_server() -> Any:
         else None
     )
 
+    create_annotations = (
+        ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=False,
+        )
+        if ToolAnnotations is not None
+        else None
+    )
+
     for name, func, annotations in (
         ("inspect_project", inspect_project, read_only_annotations),
         ("estimate_material", estimate_material, read_only_annotations),
         ("generate_materials", generate_materials, write_annotations),
         ("check_fields", check_fields, read_only_annotations),
         ("check_environment", check_environment, read_only_annotations),
+        ("probe_output_directory", probe_output_directory, create_annotations),
+        ("verify_materials", verify_materials, read_only_annotations),
         ("review_manual", review_manual, read_only_annotations),
+        ("export_manual", export_manual, create_annotations),
         ("explain_rules", explain_rules, read_only_annotations),
     ):
         server.tool(
@@ -714,8 +804,11 @@ __all__ = [
     "create_server",
     "estimate_material",
     "explain_rules",
+    "export_manual",
     "generate_materials",
     "inspect_project",
     "main",
+    "probe_output_directory",
     "review_manual",
+    "verify_materials",
 ]

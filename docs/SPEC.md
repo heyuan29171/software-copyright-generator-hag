@@ -358,9 +358,9 @@ R-04 要求文档每页 ≥ 30 行。操作手册因含图片与段落，需在�
 
 ---
 
-## 7. MCP 工具接口契约
+## 7. MCP 工具早期设计草案
 
-> 与 `D` 的单一黑盒 `kickoff()` 相反：**拆成 6 个独立工具**，使 agent 可在每步插入人工确认。
+> 以下保留初期设计供对照。v1.2.0 提供 10 个工具，实际名称和读写范围见 [MCP 工具](../README.md#mcp-工具)，参数以 `tools/list` 为准。现在用 `verify_materials(output_dir)` 只读复核已有材料，`export_manual` 导出 Word 草稿。
 
 ### 7.1 `discover_project`
 

@@ -265,6 +265,12 @@ def _shortfall_message(
     scope = "后段" if after_front else "前段"
     head = f"{scope}需要 {need} 行（{SEGMENT_PAGES} 页），"
 
+    if after_front and len(files) == 1 and available == 0:
+        return (
+            f"{head}但唯一的源文件已用于前段，后段可用素材为 0 行。"
+            "当前选材规则不在两段重复使用同一文件。请检查筛选条件，"
+            "选择包含其他实际源文件的项目目录。"
+        )
     if available < need:
         return (
             f"{head}但可用素材只有 {available} 行。请增加参与抽取的文件。"

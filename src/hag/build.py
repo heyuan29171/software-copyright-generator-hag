@@ -17,7 +17,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .application import ApplicationFields, validate
+from .application import REQUIRED_FIELDS, ApplicationFields, parse_page_count, validate
 from .audit import (
     Check,
     Level,
@@ -37,8 +37,7 @@ from .audit import (
     check_selection_warnings,
     check_version_consistency,
 )
-from .application import REQUIRED_FIELDS
-from .discovery import is_link
+from .discovery import is_link, local_directory
 from .layout import CODE_LAYOUT, MANUAL_MIN_LINES_PER_PAGE, MAX_CJK_LINES_PER_PAGE
 from .official import verify_official
 from .pipeline import PipelineError, PipelineResult, run_code_pipeline
@@ -63,7 +62,7 @@ def _assert_filename_usable(name: str) -> None:
             + " ".join(repr(ch) for ch in offending)
             + "。请更改软件全称，输出目录请单独填写。"
         )
-    if any(ord(ch) < 32 for ch in name):
+    if any(ord(ch) < 32 for ch in name) or name.splitlines() != [name]:
         raise PipelineError("软件全称含有控制字符，无法作为文件名")
     if name in {".", ".."} or not name.strip():
         raise PipelineError("软件全称不能为空或仅由空白组成")
@@ -112,21 +111,18 @@ def build_materials(
     """Generate the code material, the form values and a verification report."""
     if not software_name.strip():
         raise PipelineError("software_name is required; it appears in every header")
-    if not version.strip():
-        raise PipelineError("version is required; it appears in every header")
+    if (not version.strip() or any(ord(ch) < 32 for ch in version)
+            or version.splitlines() != [version]):
+        raise PipelineError("version is required; provide one line for the header")
 
     _assert_filename_usable(software_name)
-    root = Path(project_root).resolve()
-    if not root.is_dir():
-        raise PipelineError(f"project root is not a directory: {root}")
-
-    out = Path(output_dir) if output_dir else root / DEFAULT_OUTPUT_DIRNAME
+    try:
+        root = local_directory(project_root)
+        out = local_directory(output_dir or root / DEFAULT_OUTPUT_DIRNAME, allow_missing=True)
+    except (OSError, ValueError) as exc:
+        raise PipelineError(f"请检查项目与输出目录：{exc}") from exc
     _check_destination(out)
-    out_resolved = out.resolve()
-    if out.exists() and not out.is_dir():
-        raise PipelineError(
-            f"output path exists and is not a directory: {out}"
-        )
+    out_resolved = out
     out.mkdir(parents=True, exist_ok=True)
     official = out / "正式资料"
     _check_destination(official)
@@ -135,7 +131,7 @@ def build_materials(
     header = HeaderSpec(software_name=software_name, version=version)
     pdf_path = official / f"{software_name}-代码.pdf"
     for target in (
-        pdf_path, official / "申请表信息.txt",
+        pdf_path, *([official / "申请表信息.txt"] if fields is not None else []),
         out / "代码提取清单.json", out / "选材变化.json", out / "校验报告.md",
     ):
         _check_destination(target)
@@ -414,9 +410,7 @@ def build_materials(
 
 
 def _declared_pages(fields: ApplicationFields | None) -> int | None:
-    if fields is None or not fields.page_count.strip().isdigit():
-        return None
-    return int(fields.page_count.strip())
+    return parse_page_count(fields.page_count) if fields is not None else None
 
 
 def _merge_fields(

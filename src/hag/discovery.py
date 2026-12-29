@@ -13,6 +13,7 @@ threshold and forces an arbitrary fallback.
 from __future__ import annotations
 
 import json
+import os
 import stat
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
@@ -272,6 +273,32 @@ def is_link(path: Path) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(
         getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     )
+
+
+def local_directory(directory: Path, *, allow_missing: bool = False) -> Path:
+    """Validate each ancestor before accessing a child. Never resolve a link first."""
+    if str(directory).replace("\\", "/").startswith("//"):
+        raise ValueError("请选择本机目录，不支持网络或设备路径")
+    target = Path(os.path.abspath(directory))
+    if target.anchor.startswith(("\\\\", "//")):
+        raise ValueError("请选择本机目录")
+    if os.name == "nt":
+        import ctypes
+
+        if ctypes.windll.kernel32.GetDriveTypeW(target.anchor) == 4:  # DRIVE_REMOTE
+            raise ValueError("请选择本机磁盘上的目录")
+    for current in (*reversed(target.parents), target):
+        try:
+            linked = is_link(current)
+        except FileNotFoundError:
+            if allow_missing and current != current.parent:
+                break
+            raise
+        if linked:
+            raise ValueError("路径含有链接或目录联接，请选择普通目录")
+        if not current.is_dir():
+            raise NotADirectoryError(f"not a directory: {current}")
+    return target
 
 
 def _is_env_file(name: str) -> bool:

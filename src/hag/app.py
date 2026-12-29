@@ -101,7 +101,7 @@ def _run_self_test() -> int:
     from pathlib import Path
 
     from hag.fonts import resolve_font_pair
-    from hag.server import generate_materials, inspect_project
+    from hag.server import generate_materials, inspect_project, verify_materials
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -145,6 +145,10 @@ def _run_self_test() -> int:
             print("FAIL: no PDF")
             return 1
 
+        verified = verify_materials(str(root / "out"))
+        if not verified["ok"] or verified["rendered_pages"] != 60:
+            print("FAIL: verification:", verified["summary"])
+            return 1
         pair = resolve_font_pair()
         missing = pair.missing_characters(["自检系统 V1.0"])
         if missing:

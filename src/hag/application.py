@@ -121,7 +121,7 @@ def effective_len(text: str) -> int:
 
 @dataclass(slots=True)
 class ApplicationFields:
-    """The 25 values the user will type into the online form."""
+    """The values the user will type into the online form."""
 
     software_name: str = ""
     short_name: str = ""
@@ -306,7 +306,7 @@ def validate(fields: ApplicationFields) -> list[FieldIssue]:
     # Source line count is digits only, and is the whole program's total.
     if fields.source_line_count.strip():
         digits = fields.source_line_count.strip()
-        if not digits.isdigit():
+        if not digits.isascii() or not digits.isdecimal():
             issues.append(
                 FieldIssue(
                     "源程序量",
@@ -315,8 +315,8 @@ def validate(fields: ApplicationFields) -> list[FieldIssue]:
                 )
             )
 
-    if fields.page_count.strip() and not fields.page_count.strip().isdigit():
-        issues.append(FieldIssue("页数", "应为纯数字"))
+    if fields.page_count.strip() and parse_page_count(fields.page_count) is None:
+        issues.append(FieldIssue("页数", "请填写不超过 9 位的正整数"))
 
     # Development tools must describe the environment, not the stack.
     if fields.dev_tools.strip():
@@ -330,6 +330,15 @@ def validate(fields: ApplicationFields) -> list[FieldIssue]:
                 )
             )
 
+    # Preserve paragraph breaks in prose, but do not let a continuation line
+    # masquerade as another labelled field when the text file is read back.
+    labels = tuple(name + "：" for name, _ in fields.as_form_order())
+    for name, value in fields.as_form_order():
+        if any(ch in value for ch in "\x00\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+            if (name not in {"软件的主要功能", "软件的技术特点", "开发目的"}
+                    or "\x00" in value or any(line.startswith(labels) for line in value.splitlines()[1:])):
+                issues.append(FieldIssue(name, "含换行控制字符或重复的字段标题", "字段格式"))
+
     # Placeholders must never reach the real material. Matched as whole values
     # so a legitimate name containing 示例 is not rejected.
     for name, value in fields.as_form_order():
@@ -338,7 +347,7 @@ def validate(fields: ApplicationFields) -> list[FieldIssue]:
             continue
         if stripped in PLACEHOLDER_EXACT or stripped.startswith(PLACEHOLDER_PREFIXES):
             issues.append(
-                FieldIssue(name, f"仍含占位内容「{stripped}」，须替换为真实值", "材料完整性")
+                FieldIssue(name, "仍含占位内容，请填写真实值", "材料完整性")
             )
 
     return issues
@@ -351,12 +360,19 @@ def _value_of(fields: ApplicationFields, name: str) -> str:
     return fields.extra.get(name, "")
 
 
+def parse_page_count(value: str) -> int | None:
+    """Bound integer conversion even for malformed imported forms."""
+    value = value.strip()
+    if 0 < len(value) <= 9 and value.isascii() and value.isdecimal():
+        return int(value) or None
+    return None
+
+
 def _is_iso_date(text: str) -> bool:
     try:
-        date.fromisoformat(text)
+        return date.fromisoformat(text).isoformat() == text
     except ValueError:
         return False
-    return True
 
 
 def format_dev_tools(os_name: str, ide: str) -> str:

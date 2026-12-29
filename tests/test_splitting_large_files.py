@@ -72,6 +72,8 @@ class TestLargeFileCanBeSplit:
         with pytest.raises(SelectionError) as exc:
             select_material(spans)
         assert "可用素材" in str(exc.value)
+        assert "唯一的源文件" in str(exc.value)
+        assert "筛选条件" in str(exc.value)
 
     def test_many_large_files_produce_sixty_pages(self) -> None:
         sizes = [2836, 1712, 1360, 1308, 1135, 1083, 1066, 897, 875, 832]

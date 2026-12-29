@@ -25,13 +25,19 @@ EXPECTED_TOOL_NAMES = {
     "generate_materials",
     "check_fields",
     "check_environment",
+    "probe_output_directory",
     "review_manual",
+    "export_manual",
+    "verify_materials",
     "explain_rules",
 }
 READ_ONLY_ANNOTATIONS = (True, False, True, False)
 WRITE_ANNOTATIONS = (False, True, False, False)
+CREATE_ANNOTATIONS = (False, False, False, False)
 EXPECTED_TOOL_ANNOTATIONS = {
-    name: WRITE_ANNOTATIONS if name == "generate_materials" else READ_ONLY_ANNOTATIONS
+    name: (WRITE_ANNOTATIONS if name == "generate_materials" else
+           CREATE_ANNOTATIONS if name in {"export_manual", "probe_output_directory"} else
+           READ_ONLY_ANNOTATIONS)
     for name in EXPECTED_TOOL_NAMES
 }
 
@@ -369,7 +375,7 @@ class TestToolMetadata:
                 assert isinstance(description, str) and description.strip(), (
                     f"{tool_name}.{parameter} has no schema description"
                 )
-        assert total_parameters == 19
+        assert total_parameters == 28
 
     def test_tool_annotations_match_read_write_contract(self) -> None:
         tools = listed_tools()
@@ -491,11 +497,22 @@ class TestToolMetadata:
         assert "generate_materials" in environment
         assert "current working directory" in environment
         assert "does not install dependencies" in environment
-        assert ".hag-write-test" in environment
+        assert "read-only" in environment
+        assert "probe_output_directory" in environment
+        assert ".hag-write-test" not in environment
+        probe = descriptions["probe_output_directory"].lower()
+        assert "temporary file" in probe and "explicitly requested" in probe
+        assert "existing directory" in probe and "overwrites" in probe
+        assert "verify_materials" in generate and "retry" in generate
+        assert "existing" in descriptions["verify_materials"]
+        assert "docx" in descriptions["export_manual"]
+        assert "2 mib" in inspect and "100" in inspect
+        assert "review_manual" in descriptions["export_manual"]
 
         manual = descriptions["review_manual"].lower()
         assert "read-only" in manual
-        assert "no disk writes" in manual and "no network" in manual
+        assert "no disk writes" in manual and "network access" in manual
+        assert "export_manual" in manual
         assert "generate_materials" in manual
 
         rules = descriptions["explain_rules"].lower()

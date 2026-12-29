@@ -121,6 +121,53 @@ def chapter_number(index: int) -> str:
     return str(index)
 
 
+def from_outline(
+    software_name: str, version: str, chapters: list[dict[str, object]]
+) -> Manual:
+    """Parse the same chapter payload for validation and draft export."""
+    if not isinstance(software_name, str) or not isinstance(version, str):
+        raise ManualError("软件全称和版本号应为文本")
+    if not isinstance(chapters, list):
+        raise ManualError("chapters 应为按章节顺序排列的数组")
+
+    def text(raw: dict, key: str, where: str) -> str:
+        value = raw.get(key, "")
+        if not isinstance(value, str):
+            raise ManualError(f"{where}.{key} 应为文本")
+        return value
+
+    manual = Manual(software_name, version)
+    for position, raw in enumerate(chapters, start=1):
+        where = f"第 {position} 章"
+        if not isinstance(raw, dict):
+            raise ManualError(f"{where} 应为含 title 和 body 的对象")
+        title = text(raw, "title", where).strip()
+        if not title or "\n" in title or "\r" in title:
+            raise ManualError(f"{where}.title 需要单行标题")
+        kind = (ChapterKind.REQUIRED if title in MANUAL_REQUIRED_CHAPTERS
+                else ChapterKind.PROJECT_SPECIFIC)
+        chapter = Chapter(
+            title=title, body=text(raw, "body", where), kind=kind,
+            reason=text(raw, "reason", where), evidence=text(raw, "evidence", where),
+        )
+        figures = raw.get("figures", [])
+        if not isinstance(figures, list):
+            raise ManualError(f"{where}.figures 应为数组")
+        for offset, fig in enumerate(figures, start=1):
+            label = f"{where}第 {offset} 张图"
+            if not isinstance(fig, dict):
+                raise ManualError(f"{label}需要 index 和 caption")
+            number = fig.get("index")
+            if isinstance(number, str) and number.isascii() and number.isdigit() and len(number) < 10:
+                number = int(number)
+            if type(number) is not int or number < 1:
+                raise ManualError(f"{label}.index 应为从 1 开始的正整数")
+            # A path in an outline must never trigger a local or remote file read.
+            chapter.figures.append(Figure(str(position), number, text(fig, "caption", label)))
+        manual.chapters.append(chapter)
+    return manual
+
+
 def validate_structure(manual: Manual) -> list[str]:
     """Structural problems with the manual, in the order they occur."""
     problems: list[str] = []
@@ -281,6 +328,7 @@ __all__ = [
     "check_minimum_lines",
     "describe",
     "figure_placeholder",
+    "from_outline",
     "plan_pages",
     "validate_structure",
 ]

@@ -10,10 +10,14 @@ Every check here answers one question: will the next run succeed?
 
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from .discovery import local_directory
 
 
 class Status(str, Enum):
@@ -120,32 +124,65 @@ def check_fonts() -> Item:
     return Item("字体", Status.OK, f"{pair.mono.path.name} + {pair.cjk.path.name}")
 
 
-def check_output_writable(directory: Path | None = None) -> Item:
-    target = directory or Path.cwd()
+def check_output_directory(directory: Path | None = None) -> Item:
+    """Inspect the path and estimated permissions without creating anything."""
     try:
-        target.mkdir(parents=True, exist_ok=True)
-        probe = target / ".hag-write-test"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
-        return Item("输出目录可写", Status.OK, str(target))
-    except Exception as exc:
+        target = local_directory(directory or Path.cwd(), allow_missing=True)
+        existing = target
+        while not existing.exists() and existing != existing.parent:
+            existing = existing.parent
+        if not os.access(existing, os.W_OK | os.X_OK):
+            raise PermissionError(f"没有访问或写入 {existing} 的权限")
+    except (OSError, ValueError) as exc:
+        return Item(
+            "输出目录",
+            Status.FAIL,
+            f"无法使用 {directory or '当前工作目录'}：{exc}",
+            "检查路径和目录权限，或另选输出目录",
+        )
+    if existing != target:
+        return Item(
+            "输出目录",
+            Status.WARN,
+            f"{target} 尚不存在，最近的已有父目录为 {existing}，未实际写入",
+            "生成材料时会尝试创建目录。如需测试写入，请先创建该目录再运行写入探测",
+        )
+    return Item("输出目录", Status.OK, f"{target} 已存在，未实际写入")
+
+
+def check_output_writable(directory: Path | None = None) -> Item:
+    """Explicitly test writing in an existing directory with an exclusive temporary file."""
+    try:
+        target = local_directory(directory or Path.cwd(), allow_missing=True)
+        if not target.exists():
+            return Item(
+                "输出目录可写",
+                Status.FAIL,
+                f"{target} 尚不存在，未测试写入",
+                "请先创建该目录，或选择已有目录",
+            )
+        with NamedTemporaryFile(dir=target, prefix=".hag-write-test-", suffix=".tmp") as probe:
+            probe.write(b"ok")
+            probe.flush()
+    except (OSError, ValueError) as exc:
         return Item(
             "输出目录可写",
             Status.FAIL,
-            f"无法写入 {target}：{exc}",
-            "选择有写权限的输出目录",
+            f"无法完成 {directory or '当前工作目录'} 的写入探测：{exc}",
+            "选择有写入和删除权限的普通目录",
         )
+    return Item("输出目录可写", Status.OK, f"{target} 已通过写入探测，临时文件已清理")
 
 
 def run_all(output_dir: Path | None = None) -> EnvironmentReport:
-    """Every check, in the order a failure would bite."""
+    """Run the read-only preflight checks. Writing requires a separate explicit probe."""
     report = EnvironmentReport()
     for item in (
         check_python(),
         check_pdf_library(),
         check_pdf_reader(),
         check_fonts(),
-        check_output_writable(output_dir),
+        check_output_directory(output_dir),
     ):
         report.add(item)
     return report
